@@ -1289,38 +1289,71 @@ export default function App() {
     });
   }, [photos, searchQuery, selectedAlbum, selectedTags, selectedLicense, selectedOrientation, dateFrom, dateTo, sortBy, albumMap]);
 
-  // Tag Management handlers
+  // Tag Management handlers (syncs to Flickr via /api/tags in Live mode)
+  const syncTagsToFlickr = useCallback(async (photoId, nextTags, prevTags, successMessage) => {
+    if (dataMode !== 'live' || !proxyUrl) {
+      showToast(successMessage);
+      return;
+    }
+
+    try {
+      const base = getApiBase(proxyUrl);
+      const res = await fetch(`${base}/api/tags`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ photoId, tags: nextTags }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.stat !== 'ok') {
+        throw new Error(data.error || `Tag save failed (HTTP ${res.status})`);
+      }
+      showToast(`${successMessage} (saved to Flickr)`);
+    } catch (err) {
+      setPhotos((prev) =>
+        prev.map((p) => (p.id === photoId ? { ...p, tags: prevTags } : p))
+      );
+      showToast(err?.message || 'Could not save tags to Flickr.');
+    }
+  }, [dataMode, proxyUrl, showToast]);
+
   const handleAddTag = useCallback((photoId, tag) => {
+    const target = photos.find((p) => p.id === photoId);
+    if (!target || target.tags.includes(tag)) return;
+    const prevTags = target.tags;
+    const nextTags = [...prevTags, tag];
+
     setPhotos((prev) =>
-      prev.map((p) => {
-        if (p.id !== photoId || p.tags.includes(tag)) return p;
-        return { ...p, tags: [...p.tags, tag] };
-      })
+      prev.map((p) => (p.id === photoId ? { ...p, tags: nextTags } : p))
     );
-    showToast(`Added tag #${tag}`);
-  }, [showToast]);
+    syncTagsToFlickr(photoId, nextTags, prevTags, `Added tag #${tag}`);
+  }, [photos, syncTagsToFlickr]);
 
   const handleRemoveTag = useCallback((photoId, tagToRemove) => {
+    const target = photos.find((p) => p.id === photoId);
+    if (!target) return;
+    const prevTags = target.tags;
+    const nextTags = prevTags.filter((t) => t !== tagToRemove);
+
     setPhotos((prev) =>
-      prev.map((p) => {
-        if (p.id !== photoId) return p;
-        return { ...p, tags: p.tags.filter((t) => t !== tagToRemove) };
-      })
+      prev.map((p) => (p.id === photoId ? { ...p, tags: nextTags } : p))
     );
-    showToast(`Removed tag #${tagToRemove}`);
-  }, [showToast]);
+    syncTagsToFlickr(photoId, nextTags, prevTags, `Removed tag #${tagToRemove}`);
+  }, [photos, syncTagsToFlickr]);
 
   const handleEditTag = useCallback((photoId, oldTag, newTag) => {
+    const target = photos.find((p) => p.id === photoId);
+    if (!target) return;
+    const prevTags = target.tags;
+    const nextTags = Array.from(
+      new Set(prevTags.map((t) => (t === oldTag ? newTag : t)))
+    );
+
     setPhotos((prev) =>
-      prev.map((p) => {
-        if (p.id !== photoId) return p;
-        const nextTags = p.tags.map((t) => (t === oldTag ? newTag : t));
-        return { ...p, tags: Array.from(new Set(nextTags)) };
-      })
+      prev.map((p) => (p.id === photoId ? { ...p, tags: nextTags } : p))
     );
     setSelectedTags((prev) => prev.map((t) => (t === oldTag ? newTag : t)));
-    showToast(`Renamed #${oldTag} → #${newTag}`);
-  }, [showToast]);
+    syncTagsToFlickr(photoId, nextTags, prevTags, `Renamed #${oldTag} → #${newTag}`);
+  }, [photos, syncTagsToFlickr]);
 
   // Title-based download handler
   const handleDownload = useCallback((photo) => {
