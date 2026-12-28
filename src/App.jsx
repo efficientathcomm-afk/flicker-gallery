@@ -321,13 +321,28 @@ function sanitizeFilename(title, fallbackId) {
  * Downloads an image using a sanitized photo title instead of Flickr's numeric filename.
  * Uses fetch -> Blob -> ObjectURL, with a clean fallback notice if CORS blocks the fetch.
  */
-async function downloadPhotoByTitle(photo, onStatus) {
-  const filename = sanitizeFilename(photo.title, photo.id);
-  onStatus?.({ state: 'loading', filename });
+function getApiBase(photosEndpoint = '/api/photos') {
+  const trimmed = String(photosEndpoint || '/api/photos').trim();
+  if (!trimmed || trimmed.startsWith('/')) {
+    const idx = trimmed.indexOf('/api/');
+    return idx >= 0 ? trimmed.slice(0, idx) : '';
+  }
   try {
-    const response = await fetch(photo.imageUrl, { mode: 'cors' });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const blob = await response.blob();
+    const url = new URL(trimmed);
+    const idx = url.pathname.indexOf('/api/');
+    const prefix = idx >= 0 ? url.pathname.slice(0, idx) : '';
+    return `${url.origin}${prefix}`;
+  } catch {
+    return '';
+  }
+}
+
+async function downloadPhotoByTitle(photo, onStatus, proxyEndpoint = '') {
+  const filename = sanitizeFilename(photo.title, photo.id);
+  const targetUrl = photo.originalUrl || photo.imageUrl;
+  onStatus?.({ state: 'loading', filename });
+
+  const saveBlob = (blob) => {
     const objectUrl = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = objectUrl;
@@ -338,15 +353,34 @@ async function downloadPhotoByTitle(photo, onStatus) {
     setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
     onStatus?.({ state: 'success', filename });
     return { ok: true, filename };
+  };
+
+  try {
+    const response = await fetch(targetUrl, { mode: 'cors' });
+    if (response.ok) return saveBlob(await response.blob());
   } catch {
-    onStatus?.({
-      state: 'cors',
-      filename,
-      message: `CORS prevented automatic rename to "${filename}". Opened image in a new tab so you can save it manually.`
-    });
-    window.open(photo.imageUrl, '_blank', 'noopener,noreferrer');
-    return { ok: false, filename };
+    // Expected on live.staticflickr.com when CORS blocks direct reads
   }
+
+  if (proxyEndpoint) {
+    try {
+      const base = getApiBase(proxyEndpoint);
+      const baseName = filename.replace(/\.jpg$/i, '');
+      const proxyUrl = `${base}/api/download?url=${encodeURIComponent(targetUrl)}&title=${encodeURIComponent(baseName)}`;
+      const proxyRes = await fetch(proxyUrl);
+      if (proxyRes.ok) return saveBlob(await proxyRes.blob());
+    } catch {
+      // Fall through to opening the image directly
+    }
+  }
+
+  onStatus?.({
+    state: 'cors',
+    filename,
+    message: `CORS prevented automatic rename to "${filename}". Opened image in a new tab so you can save it manually.`
+  });
+  window.open(targetUrl, '_blank', 'noopener,noreferrer');
+  return { ok: false, filename };
 }
 
 function getLicenseMeta(licenseId) {
@@ -852,7 +886,7 @@ function AccountSettingsModal({
   const handleConnectLive = () => {
     const trimmed = inputProxy.trim();
     if (!trimmed) {
-      setError('Enter your Node/Express proxy endpoint URL (e.g., http://localhost:3000/api/photos).');
+      setError('Enter your proxy endpoint path or URL (e.g., /api/photos).');
       return;
     }
     onSaveAccount({
@@ -941,13 +975,13 @@ function AccountSettingsModal({
             </label>
             <input
               id="proxy-url"
-              type="url"
+              type="text"
               value={inputProxy}
               onChange={(e) => {
                 setInputProxy(e.target.value);
                 setError('');
               }}
-              placeholder="http://localhost:3000/api/photos"
+              placeholder="/api/photos"
               className="w-full px-3 py-2 text-sm rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
             />
             {error && <p className="text-xs text-rose-600 mt-1.5">{error}</p>}
@@ -990,72 +1024,6 @@ function AccountSettingsModal({
   );
 }
 
-function getApiBase(photosEndpoint = "/api/photos") {
-  const trimmed = String(photosEndpoint || "/api/photos").trim();
-  if (!trimmed || trimmed.startsWith("/")) {
-    const idx = trimmed.indexOf("/api/");
-    return idx >= 0 ? trimmed.slice(0, idx) : "";
-  }
-  try {
-    const url = new URL(trimmed);
-    const idx = url.pathname.indexOf("/api/");
-    const prefix = idx >= 0 ? url.pathname.slice(0, idx) : "";
-    return `${url.origin}${prefix}`;
-  } catch {
-    return "";
-  }
-}
-
-function sanitizeFilename(title = "flickr-photo") {
-const cleaned = String(title)
-  .replace(/[\u0000-\u001f\\/:*?"<>|]+/g, " ")
-  .replace(/\s+/g, "-")
-  .replace(/^-+|-+$/g, "");
-  return cleaned || "flickr-photo";
-}
-
-function normalizeAlbum(raw) {
-  return {
-    id: String(raw.id),
-    title: raw.title?._content ?? raw.title ?? "Untitled Album",
-    description: raw.description?._content ?? raw.description ?? "",
-    count: Number(raw.photos ?? raw.count ?? 0),
-  };
-}
-
-function normalizePhoto(raw, albumsById = {}) {
-  const tags = Array.isArray(raw.tags)
-    ? raw.tags
-    : String(raw.tags || "")
-        .split(/\s+/)
-        .map((t) => t.trim())
-        .filter(Boolean);
-
-  const albumId = raw.albumId ? String(raw.albumId) : "";
-  const albumTitle = raw.albumTitle ?? albumsById[albumId]?.title ?? "";
-  const bestUrl = raw.url_o || raw.url_l || raw.url_m || raw.url || "";
-  const width = Number(raw.o_width || raw.width_l || raw.width_m || raw.width || 0);
-  const height = Number(raw.o_height || raw.height_l || raw.height_m || raw.height || 0);
-
-  return {
-    id: String(raw.id),
-    title: raw.title || "Untitled",
-    description: raw.description?._content ?? raw.description ?? "",
-    dateTaken: raw.datetaken || raw.dateTaken || "",
-    tags,
-    license: String(raw.license ?? "0"),
-    albumId,
-    albumTitle,
-    url: bestUrl,
-    thumbUrl: raw.url_m || raw.url_l || bestUrl,
-    originalUrl: raw.url_o || "",
-    width,
-    height,
-    flickrUrl:
-      raw.flickrUrl ||
-      (raw.owner ? `https://www.flickr.com/photos/${raw.owner}/${raw.id}/` : ""),
-  };
-}
 
 /**
  * Main App Component
@@ -1079,7 +1047,7 @@ export default function App() {
   // Data state
   const [dataMode, setDataMode] = useState('demo');
   const [proxyUrl, setProxyUrl] = useState('');
-  const [albums] = useState(INITIAL_ALBUMS);
+  const [albums, setAlbums] = useState(INITIAL_ALBUMS);
   const [photos, setPhotos] = useState(INITIAL_PHOTOS);
   const [loading, setLoading] = useState(false);
   const [fetchError, setFetchError] = useState('');
@@ -1091,152 +1059,7 @@ export default function App() {
   const [downloadStatuses, setDownloadStatuses] = useState({});
   const [toastMessage, setToastMessage] = useState('');
 
-  const fetchAlbums = useCallback(
-  async ({ signal } = {}) => {
-    const base = getApiBase(liveConfig.endpoint);
-    const params = new URLSearchParams();
-    if (liveConfig.userId) params.set("user_id", liveConfig.userId);
 
-    const res = await fetch(`${base}/api/albums?${params.toString()}`, { signal });
-    if (!res.ok) throw new Error(`Albums request failed (${res.status})`);
-
-    const data = await res.json();
-    if (data.stat && data.stat !== "ok") {
-      throw new Error(data.message || "Flickr returned an album error");
-    }
-
-    const rawList = data.photosets?.photoset ?? data.albums ?? [];
-    const normalized = rawList.map(normalizeAlbum);
-    setAlbums(normalized);
-    return normalized;
-  },
-  [liveConfig.endpoint, liveConfig.userId]
-);
-
-const fetchPhotos = useCallback(
-  async ({
-    q = "",
-    tags = [],
-    album = "",
-    minDate = "",
-    maxDate = "",
-    page = 1,
-    perPage = 60,
-    albumsById = {},
-    signal,
-  } = {}) => {
-    const endpoint = liveConfig.endpoint || "/api/photos";
-    const url = new URL(endpoint, window.location.origin);
-
-    if (liveConfig.userId) url.searchParams.set("user_id", liveConfig.userId);
-    if (album) url.searchParams.set("album", album);
-    if (q.trim()) url.searchParams.set("q", q.trim());
-    if (tags.length) url.searchParams.set("tags", [...tags].sort().join(","));
-    if (minDate) url.searchParams.set("minDate", minDate);
-    if (maxDate) url.searchParams.set("maxDate", maxDate);
-    url.searchParams.set("page", String(page));
-    url.searchParams.set("perPage", String(perPage));
-
-    const res = await fetch(url.toString(), { signal });
-    if (!res.ok) throw new Error(`Photos request failed (${res.status})`);
-
-    const data = await res.json();
-    if (data.stat && data.stat !== "ok") {
-      throw new Error(data.message || "Flickr returned a photo error");
-    }
-
-    const container = data.photoset ?? data.photos ?? {};
-    const rawPhotos = container.photo ?? data.photos ?? [];
-    const normalized = rawPhotos.map((item) =>
-      normalizePhoto(
-        {
-          ...item,
-          albumId: item.albumId || album || "",
-        },
-        albumsById
-      )
-    );
-
-    setPhotos(normalized);
-    setPagination({
-      page: Number(container.page ?? page),
-      pages: Number(container.pages ?? 1),
-      total: Number(container.total ?? normalized.length),
-    });
-
-    return normalized;
-  },
-  [liveConfig.endpoint, liveConfig.userId]
-);
-
-const downloadPhotoByTitle = useCallback(
-  async (photo) => {
-    const targetUrl = photo.originalUrl || photo.url || photo.thumbUrl;
-    if (!targetUrl) {
-      setNotice({ type: "error", message: "No downloadable image URL is available." });
-      return;
-    }
-
-    const baseFilename = sanitizeFilename(photo.title);
-    const triggerBlobDownload = (blob, fallbackExt = "jpg") => {
-      const extFromMime = blob.type.includes("png")
-        ? "png"
-        : blob.type.includes("webp")
-          ? "webp"
-          : fallbackExt;
-      const objectUrl = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = objectUrl;
-      link.download = `${baseFilename}.${extFromMime}`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
-    };
-
-    // 1. Fast path: direct CORS-enabled fetch
-    try {
-      const directRes = await fetch(targetUrl, { mode: "cors" });
-      if (directRes.ok) {
-        triggerBlobDownload(await directRes.blob());
-        return;
-      }
-    } catch {
-      // Expected on live.staticflickr.com when CORS blocks direct reads
-    }
-
-    // 2. Fallback: Vercel proxy with Content-Disposition filename
-    try {
-      const base = getApiBase(liveConfig.endpoint);
-      const proxyUrl = `${base}/api/download?url=${encodeURIComponent(targetUrl)}&title=${encodeURIComponent(baseFilename)}`;
-      const proxyRes = await fetch(proxyUrl);
-
-      if (proxyRes.ok) {
-        triggerBlobDownload(await proxyRes.blob());
-        return;
-      }
-
-      if (proxyRes.status === 413) {
-        window.open(targetUrl, "_blank", "noopener,noreferrer");
-        setNotice({
-          type: "info",
-          message: "Original exceeded proxy size limit; opened direct Flickr file in a new tab.",
-        });
-        return;
-      }
-
-      throw new Error(`Proxy download failed (${proxyRes.status})`);
-    } catch {
-      window.open(targetUrl, "_blank", "noopener,noreferrer");
-      setNotice({
-        type: "warn",
-        message: "Could not force a renamed download; opened the image in a new tab.",
-      });
-    }
-  },
-  [liveConfig.endpoint]
-);
-  
   const isFirstRender = useRef(true);
 
   const showToast = useCallback((msg) => {
@@ -1288,25 +1111,71 @@ const downloadPhotoByTitle = useCallback(
     }
   }, [searchQuery, selectedAlbum, selectedTags, selectedLicense, selectedOrientation, dateFrom, dateTo, sortBy]);
 
+  // Live API: fetch albums once when Live mode is enabled
+  useEffect(() => {
+    if (dataMode !== 'live' || !proxyUrl) return;
+    const controller = new AbortController();
+
+    const loadLiveAlbums = async () => {
+      try {
+        const base = getApiBase(proxyUrl);
+        const params = new URLSearchParams();
+        if (account.nsid) params.set('user_id', account.nsid);
+        const res = await fetch(`${base}/api/albums?${params.toString()}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.stat && data.stat !== 'ok') return;
+
+        const rawSets = data?.photosets?.photoset || [];
+        if (rawSets.length > 0) {
+          setAlbums(
+            rawSets.map((s) => ({
+              id: String(s.id),
+              title: s.title?._content || s.title || 'Untitled Album',
+              description: s.description?._content || s.description || '',
+              dateSpan: s.count_photos ? `${s.count_photos} photos` : '',
+            }))
+          );
+        }
+      } catch (err) {
+        if (err?.name !== 'AbortError') {
+          setFetchError(err?.message || 'Unable to load albums from live proxy.');
+        }
+      }
+    };
+
+    loadLiveAlbums();
+    return () => controller.abort();
+  }, [dataMode, proxyUrl, account.nsid]);
+
   // Live API Proxy fetch scoped to designated user account
   useEffect(() => {
     if (dataMode !== 'live' || !proxyUrl) return;
-    let cancelled = false;
+    const controller = new AbortController();
 
     const loadLivePhotos = async () => {
       setLoading(true);
       setFetchError('');
       try {
-        const url = new URL(proxyUrl);
-        url.searchParams.set('user_id', account.nsid);
-        if (searchQuery.trim()) url.searchParams.set('text', searchQuery.trim());
+        const url = new URL(proxyUrl, window.location.origin);
+        if (account.nsid) url.searchParams.set('user_id', account.nsid);
+        if (selectedAlbum !== 'all') url.searchParams.set('album', selectedAlbum);
+        if (searchQuery.trim()) url.searchParams.set('q', searchQuery.trim());
         if (selectedTags.length > 0) url.searchParams.set('tags', selectedTags.join(','));
-        if (selectedLicense !== 'all') url.searchParams.set('license', selectedLicense);
+        if (dateFrom) url.searchParams.set('minDate', dateFrom);
+        if (dateTo) url.searchParams.set('maxDate', dateTo);
 
-        const res = await fetch(url.toString());
+        const res = await fetch(url.toString(), { signal: controller.signal });
         if (!res.ok) throw new Error(`Proxy responded with HTTP ${res.status}`);
         const data = await res.json();
-        const rawList = data?.photos?.photo || [];
+        if (data.stat && data.stat !== 'ok') {
+          throw new Error(data.message || 'Flickr API returned an error.');
+        }
+
+        const container = data?.photoset || data?.photos || {};
+        const rawList = container.photo || [];
 
         const normalized = rawList.map((p) => {
           const w = Number(p.o_width || p.width_l || p.width_m || 4);
@@ -1318,35 +1187,36 @@ const downloadPhotoByTitle = useCallback(
           const licenseMeta = getLicenseMeta(p.license ?? '0');
           return {
             id: String(p.id),
-            albumId: p.album_id || INITIAL_ALBUMS[0].id,
+            albumId: selectedAlbum !== 'all' ? selectedAlbum : (p.album_id || ''),
             title: p.title || 'Untitled Photo',
-            description: p.description?._content || 'Loaded via live Flickr API proxy.',
+            description: p.description?._content || '',
             ownerName: p.ownername || account.displayName,
-            dateTaken: (p.datetaken || '').slice(0, 10) || '2026-01-01',
-            tags: p.tags ? String(p.tags).split(/\s+/).filter(Boolean).slice(0, 8) : [],
+            dateTaken: (p.datetaken || '').slice(0, 10) || '',
+            tags: p.tags ? String(p.tags).split(/\s+/).filter(Boolean) : [],
             licenseId: String(p.license ?? '0'),
             licenseLabel: licenseMeta.short,
             orientation,
             dimensions: p.o_width && p.o_height ? `${p.o_width} × ${p.o_height}` : 'Standard',
             imageUrl: p.url_l || p.url_m || `https://live.staticflickr.com/${p.server}/${p.id}_${p.secret}_b.jpg`,
-            flickrUrl: `https://www.flickr.com/photos/${account.username}/${p.id}`,
+            originalUrl: p.url_o || '',
+            flickrUrl: `https://www.flickr.com/photos/${account.nsid || account.username}/${p.id}`,
             views: Number(p.views || 0),
           };
         });
 
-        if (!cancelled) setPhotos(normalized);
+        setPhotos(normalized);
       } catch (err) {
-        if (!cancelled) setFetchError(err?.message || 'Unable to connect to live proxy endpoint.');
+        if (err?.name !== 'AbortError') {
+          setFetchError(err?.message || 'Unable to connect to live proxy endpoint.');
+        }
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     };
 
     loadLivePhotos();
-    return () => {
-      cancelled = true;
-    };
-  }, [dataMode, proxyUrl, account, searchQuery, selectedTags, selectedLicense]);
+    return () => controller.abort();
+  }, [dataMode, proxyUrl, account, searchQuery, selectedAlbum, selectedTags, dateFrom, dateTo]);
 
   // Extract sorted unique tags dynamically as user adds/edits/removes tags
   const allTags = useMemo(() => {
@@ -1445,16 +1315,20 @@ const downloadPhotoByTitle = useCallback(
 
   // Title-based download handler
   const handleDownload = useCallback((photo) => {
-    downloadPhotoByTitle(photo, (status) => {
-      setDownloadStatuses((prev) => ({ ...prev, [photo.id]: status }));
-      if (status.state === 'success') {
-        showToast(`Downloaded "${status.filename}"`);
-        setTimeout(() => {
-          setDownloadStatuses((prev) => ({ ...prev, [photo.id]: null }));
-        }, 2500);
-      }
-    });
-  }, [showToast]);
+    downloadPhotoByTitle(
+      photo,
+      (status) => {
+        setDownloadStatuses((prev) => ({ ...prev, [photo.id]: status }));
+        if (status.state === 'success') {
+          showToast(`Downloaded "${status.filename}"`);
+          setTimeout(() => {
+            setDownloadStatuses((prev) => ({ ...prev, [photo.id]: null }));
+          }, 2500);
+        }
+      },
+      dataMode === 'live' ? proxyUrl : ''
+    );
+  }, [showToast, dataMode, proxyUrl]);
 
   const toggleTag = useCallback((tag) => {
     setSelectedTags((prev) =>
