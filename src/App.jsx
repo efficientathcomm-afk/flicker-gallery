@@ -321,6 +321,15 @@ function sanitizeFilename(title, fallbackId) {
  * Downloads an image using a sanitized photo title instead of Flickr's numeric filename.
  * Uses fetch -> Blob -> ObjectURL, with a clean fallback notice if CORS blocks the fetch.
  */
+function asText(value, fallback = '') {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object' && '_content' in value) {
+    return String(value._content ?? fallback);
+  }
+  if (value == null) return fallback;
+  return String(value);
+}
+
 function getApiBase(photosEndpoint = '/api/photos') {
   const trimmed = String(photosEndpoint || '/api/photos').trim();
   if (!trimmed || trimmed.startsWith('/')) {
@@ -1133,8 +1142,8 @@ export default function App() {
           setAlbums(
             rawSets.map((s) => ({
               id: String(s.id),
-              title: s.title?._content || s.title || 'Untitled Album',
-              description: s.description?._content || s.description || '',
+              title: asText(s.title, 'Untitled Album') || 'Untitled Album',
+              description: asText(s.description, ''),
               dateSpan: s.count_photos ? `${s.count_photos} photos` : '',
             }))
           );
@@ -1188,11 +1197,11 @@ export default function App() {
           return {
             id: String(p.id),
             albumId: selectedAlbum !== 'all' ? selectedAlbum : (p.album_id || ''),
-            title: p.title || 'Untitled Photo',
-            description: p.description?._content || '',
-            ownerName: p.ownername || account.displayName,
-            dateTaken: (p.datetaken || '').slice(0, 10) || '',
-            tags: p.tags ? String(p.tags).split(/\s+/).filter(Boolean) : [],
+            title: asText(p.title, 'Untitled Photo') || 'Untitled Photo',
+            description: asText(p.description, ''),
+            ownerName: asText(p.ownername, account.displayName) || account.displayName,
+            dateTaken: asText(p.datetaken, '').slice(0, 10) || '',
+            tags: p.tags ? asText(p.tags, '').split(/\s+/).filter(Boolean) : [],
             licenseId: String(p.license ?? '0'),
             licenseLabel: licenseMeta.short,
             orientation,
