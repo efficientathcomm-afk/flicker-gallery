@@ -1,6 +1,6 @@
 export default async function handler(req, res) {
-  const apiKey = process.env.86fb91af105164f168484e7fa5961364;
-  const userId = process.env.gettysburgathletics;
+  const apiKey = process.env.FLICKR_API_KEY;
+  const userId = process.env.FLICKR_USER_ID;
 
   if (!apiKey || !userId) {
     return res.status(500).json({ error: "Missing FLICKR_API_KEY or FLICKR_USER_ID" });
