@@ -1,43 +1,41 @@
 export default async function handler(req, res) {
-  const apiKey = process.env.FLICKR_API_KEY;
-  const userId = process.env.FLICKR_USER_ID;
+  const apiKey = (process.env.FLICKR_API_KEY || "").trim();
+  const userId = (process.env.FLICKR_USER_ID || "").trim();
 
   if (!apiKey || !userId) {
     return res.status(500).json({ error: "Missing FLICKR_API_KEY or FLICKR_USER_ID" });
   }
 
   const {
-    q = "",
-    tags = "",
     album = "",
-    minDate = "",
-    maxDate = "",
     page = "1",
-    perPage = "60",
+    perPage = "200",
   } = req.query;
 
-  const isAlbum = Boolean(album);
+  const isAlbum = Boolean(album && album !== "all");
 
   const params = new URLSearchParams({
-    method: isAlbum ? "flickr.photosets.getPhotos" : "flickr.photos.search",
+    method: isAlbum ? "flickr.photosets.getPhotos" : "flickr.people.getPublicPhotos",
     api_key: apiKey,
     user_id: userId,
     format: "json",
     nojsoncallback: "1",
     page: String(page),
-    per_page: String(perPage),
-    extras: "date_taken,tags,license,url_m,url_l,url_o,o_dims,description,owner_name",
+    per_page: String(Math.min(Number(perPage) || 200, 500)),
+    extras: "date_taken,tags,license,url_m,url_l,url_o,o_dims,description,owner_name,views",
     ...(isAlbum ? { photoset_id: String(album) } : {}),
-    ...(!isAlbum && q ? { text: String(q) } : {}),
-    ...(!isAlbum && tags ? { tags: String(tags), tag_mode: "all" } : {}),
-    ...(!isAlbum && minDate ? { min_taken_date: String(minDate) } : {}),
-    ...(!isAlbum && maxDate ? { max_taken_date: String(maxDate) } : {}),
   });
 
   try {
     const response = await fetch(`https://api.flickr.com/services/rest/?${params}`);
     const data = await response.json();
-    res.setHeader("Cache-Control", "s-maxage=120, stale-while-revalidate=300");
+
+    if (data.stat === "ok") {
+      res.setHeader("Cache-Control", "s-maxage=120, stale-while-revalidate=300");
+    } else {
+      res.setHeader("Cache-Control", "no-store");
+    }
+
     return res.status(200).json(data);
   } catch (err) {
     return res.status(500).json({ error: "Failed to fetch photos", details: err.message });
