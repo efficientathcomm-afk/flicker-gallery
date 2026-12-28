@@ -1007,10 +1007,10 @@ function getApiBase(photosEndpoint = "/api/photos") {
 }
 
 function sanitizeFilename(title = "flickr-photo") {
-  const cleaned = String(title)
-    .replace(/[\\/:*?"<>|]+/g, " ")
-    .replace(/\s+/g, "-")
-    .replace(/^-+|-+$/g, "");
+const cleaned = String(title)
+  .replace(/[\u0000-\u001f\\/:*?"<>|]+/g, " ")
+  .replace(/\s+/g, "-")
+  .replace(/^-+|-+$/g, "");
   return cleaned || "flickr-photo";
 }
 
