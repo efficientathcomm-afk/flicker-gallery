@@ -307,13 +307,12 @@ const INITIAL_PHOTOS = [
  * Sanitizes a photo title into a clean, safe filename for downloads.
  */
 function sanitizeFilename(title, fallbackId) {
-  const base = (title || `flickr-photo-${fallbackId}`)
-    .toLowerCase()
+  const raw = String(title || `flickr-photo-${fallbackId}`)
+    .replace(/[\u0000-\u001f\\/:*?"<>|]+/g, '')
+    .replace(/\s+/g, ' ')
     .trim()
-    .replace(/[^a-z0-9\s-]/g, '')
-    .replace(/\s+/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-|-$/g, '');
+    .replace(/^[. ]+|[. ]+$/g, '');
+  const base = raw.replace(/\.(jpe?g|png|webp)$/i, '');
   return `${base || `flickr-photo-${fallbackId}`}.jpg`;
 }
 
@@ -376,9 +375,39 @@ function getApiBase(photosEndpoint = '/api/photos') {
 async function downloadPhotoByTitle(photo, onStatus, proxyEndpoint = '') {
   const filename = sanitizeFilename(photo.title, photo.id);
   const targetUrl = photo.originalUrl || photo.imageUrl;
+
+  // Open Save As picker immediately on Chrome/Edge (must run inside the click gesture)
+  let fileHandle = null;
+  if (typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function') {
+    try {
+      fileHandle = await window.showSaveFilePicker({
+        suggestedName: filename,
+        types: [
+          {
+            description: 'Image file',
+            accept: { 'image/jpeg': ['.jpg', '.jpeg'], 'image/png': ['.png'], 'image/webp': ['.webp'] },
+          },
+        ],
+      });
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        onStatus?.(null);
+        return { ok: false, cancelled: true, filename };
+      }
+      fileHandle = null;
+    }
+  }
+
   onStatus?.({ state: 'loading', filename });
 
-  const saveBlob = (blob) => {
+  const saveBlob = async (blob) => {
+    if (fileHandle) {
+      const writable = await fileHandle.createWritable();
+      await writable.write(blob);
+      await writable.close();
+      onStatus?.({ state: 'success', filename: fileHandle.name || filename });
+      return { ok: true, filename: fileHandle.name || filename };
+    }
     const objectUrl = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = objectUrl;
@@ -393,7 +422,7 @@ async function downloadPhotoByTitle(photo, onStatus, proxyEndpoint = '') {
 
   try {
     const response = await fetch(targetUrl, { mode: 'cors' });
-    if (response.ok) return saveBlob(await response.blob());
+    if (response.ok) return await saveBlob(await response.blob());
   } catch {
     // Expected on live.staticflickr.com when CORS blocks direct reads
   }
@@ -404,7 +433,7 @@ async function downloadPhotoByTitle(photo, onStatus, proxyEndpoint = '') {
       const baseName = filename.replace(/\.jpg$/i, '');
       const proxyUrl = `${base}/api/download?url=${encodeURIComponent(targetUrl)}&title=${encodeURIComponent(baseName)}`;
       const proxyRes = await fetch(proxyUrl);
-      if (proxyRes.ok) return saveBlob(await proxyRes.blob());
+      if (proxyRes.ok) return await saveBlob(await proxyRes.blob());
     } catch {
       // Fall through to opening the image directly
     }
@@ -904,6 +933,11 @@ function PhotoModal({
   const [editingTag, setEditingTag] = useState(null);
   const [editingValue, setEditingValue] = useState('');
   const [activeSuggestionIdx, setActiveSuggestionIdx] = useState(0);
+  const [zoom, setZoom] = useState(1);
+
+  useEffect(() => {
+    setZoom(1);
+  }, [photo.id]);
 
   const activeRoster = useMemo(
     () => rosters.find((r) => r.id === activeRosterId) || rosters[0] || DEFAULT_ROSTERS[0],
@@ -1057,14 +1091,55 @@ function PhotoModal({
           <X className="w-4 h-4" />
         </button>
 
-        {/* Left: High-res Photo Preview + Download Action */}
+        {/* Left: High-res Photo Preview + Zoom + Download Action */}
         <div className="lg:w-[54%] bg-slate-100 flex flex-col justify-between p-4 sm:p-6 gap-4">
-          <div className="flex-1 flex items-center justify-center min-h-[260px]">
-            <img
-              src={photo.imageUrl}
-              alt={photo.title}
-              className="max-h-[56vh] lg:max-h-[68vh] w-auto max-w-full rounded-xl shadow-md object-contain"
-            />
+          <div className="relative flex-1 min-h-[260px] max-h-[60vh] lg:max-h-[70vh] rounded-xl bg-slate-200/40 overflow-hidden flex">
+            <div className={`flex-1 overflow-auto ${zoom === 1 ? 'flex items-center justify-center' : ''}`}>
+              <img
+                src={zoom > 1 && photo.originalUrl ? photo.originalUrl : photo.imageUrl}
+                alt={photo.title}
+                onClick={() => setZoom((z) => (z === 1 ? 2 : 1))}
+                title={zoom === 1 ? 'Click to zoom in (2×)' : 'Click to reset zoom'}
+                style={
+                  zoom > 1
+                    ? { width: `${zoom * 100}%`, maxWidth: 'none', maxHeight: 'none' }
+                    : undefined
+                }
+                className={`rounded-xl shadow-md transition-all duration-150 ${
+                  zoom > 1
+                    ? 'h-auto cursor-zoom-out'
+                    : 'max-h-[56vh] lg:max-h-[68vh] w-auto max-w-full object-contain cursor-zoom-in'
+                }`}
+              />
+            </div>
+            <div className="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 inline-flex items-center gap-1 bg-slate-900/80 backdrop-blur text-white text-[11px] font-medium px-2.5 py-1 rounded-full shadow-lg">
+              <button
+                type="button"
+                onClick={() => setZoom((z) => Math.max(1, Number((z - 0.5).toFixed(1))))}
+                disabled={zoom <= 1}
+                aria-label="Zoom out"
+                className="px-1.5 py-0.5 rounded hover:bg-white/15 disabled:opacity-40 cursor-pointer"
+              >
+                −
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoom(1)}
+                title="Reset zoom"
+                className="px-1.5 py-0.5 rounded hover:bg-white/15 min-w-[3.25rem] text-center cursor-pointer"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoom((z) => Math.min(4, Number((z + 0.5).toFixed(1))))}
+                disabled={zoom >= 4}
+                aria-label="Zoom in"
+                className="px-1.5 py-0.5 rounded hover:bg-white/15 disabled:opacity-40 cursor-pointer"
+              >
+                +
+              </button>
+            </div>
           </div>
 
           <div className="bg-white/90 backdrop-blur-sm rounded-xl border border-slate-200 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -2089,7 +2164,7 @@ export default function App() {
       photo,
       (status) => {
         setDownloadStatuses((prev) => ({ ...prev, [photo.id]: status }));
-        if (status.state === 'success') {
+        if (status?.state === 'success') {
           showToast(`Downloaded "${status.filename}"`);
           setTimeout(() => {
             setDownloadStatuses((prev) => ({ ...prev, [photo.id]: null }));
