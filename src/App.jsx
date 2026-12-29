@@ -1109,9 +1109,12 @@ export default function App() {
   const albumsWithCounts = useMemo(() => {
     return albums.map((album) => ({
       ...album,
-      photoCount: photos.filter((p) => p.albumId === album.id).length,
+      photoCount:
+        dataMode === 'live' && typeof album.remoteCount === 'number'
+          ? album.remoteCount
+          : photos.filter((p) => p.albumId === album.id).length,
     }));
-  }, [albums, photos]);
+  }, [albums, photos, dataMode]);
 
   const albumMap = useMemo(() => {
     const map = new Map();
@@ -1162,21 +1165,22 @@ export default function App() {
         const res = await fetch(`${base}/api/albums?${params.toString()}`, {
           signal: controller.signal,
         });
-        if (!res.ok) return;
+        if (!res.ok) throw new Error(`Albums request failed (HTTP ${res.status})`);
         const data = await res.json();
-        if (data.stat && data.stat !== 'ok') return;
+        if (data.stat && data.stat !== 'ok') {
+          throw new Error(data.message || 'Flickr returned an error loading albums.');
+        }
 
         const rawSets = data?.photosets?.photoset || [];
-        if (rawSets.length > 0) {
-          setAlbums(
-            rawSets.map((s) => ({
-              id: String(s.id),
-              title: asText(s.title, 'Untitled Album') || 'Untitled Album',
-              description: asText(s.description, ''),
-              dateSpan: s.count_photos ? `${s.count_photos} photos` : '',
-            }))
-          );
-        }
+        setAlbums(
+          rawSets.map((s) => ({
+            id: String(s.id),
+            title: asText(s.title, 'Untitled Album') || 'Untitled Album',
+            description: asText(s.description, ''),
+            dateSpan: s.count_photos ? `${s.count_photos} photos` : '',
+            remoteCount: Number(s.count_photos ?? s.photos ?? 0),
+          }))
+        );
       } catch (err) {
         if (err?.name !== 'AbortError') {
           setFetchError(err?.message || 'Unable to load albums from live proxy.');
