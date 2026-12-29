@@ -1067,8 +1067,21 @@ function AccountSettingsModal({
 export default function App() {
   const initialFilters = useMemo(() => readFiltersFromURL(), []);
 
-  // Designated account scope
-  const [account, setAccount] = useState(DEFAULT_ACCOUNT);
+  // Load saved preferences so Live mode & account stay sticky across reloads
+  const savedConfig = useMemo(() => {
+    try {
+      const raw = window.localStorage.getItem('flickr_gallery_config');
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  }, []);
+
+  // Designated account scope (server env vars drive Live mode automatically)
+  const [account, setAccount] = useState(() => ({
+    ...DEFAULT_ACCOUNT,
+    ...(savedConfig.account || {}),
+  }));
 
   // Filter & Sort state synced with window.location.search
   const [searchQuery, setSearchQuery] = useState(initialFilters.q);
@@ -1080,9 +1093,9 @@ export default function App() {
   const [dateTo, setDateTo] = useState(initialFilters.dateTo);
   const [sortBy, setSortBy] = useState(initialFilters.sort);
 
-  // Data state
-  const [dataMode, setDataMode] = useState('demo');
-  const [proxyUrl, setProxyUrl] = useState('');
+  // Data state (defaults straight to Live mode via Vercel /api/photos)
+  const [dataMode, setDataMode] = useState(savedConfig.dataMode || 'live');
+  const [proxyUrl, setProxyUrl] = useState(savedConfig.proxyUrl || '/api/photos');
   const [albums, setAlbums] = useState(INITIAL_ALBUMS);
   const [photos, setPhotos] = useState(INITIAL_PHOTOS);
   const [loading, setLoading] = useState(false);
@@ -1097,6 +1110,18 @@ export default function App() {
   const [downloadStatuses, setDownloadStatuses] = useState({});
   const [toastMessage, setToastMessage] = useState('');
 
+
+  // Persist account & data source choice in localStorage
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        'flickr_gallery_config',
+        JSON.stringify({ account, dataMode, proxyUrl })
+      );
+    } catch {
+      // Ignore storage errors (e.g., private browsing limits)
+    }
+  }, [account, dataMode, proxyUrl]);
 
   const isFirstRender = useRef(true);
 
@@ -1218,6 +1243,29 @@ export default function App() {
         const rawList = container.photo || [];
         const normalized = rawList.map((p) => normalizeFlickrPhoto(p, selectedAlbum, account));
 
+        if (rawList.length > 0) {
+          const first = rawList[0];
+          const realOwner = asText(first.ownername, '');
+          const realNsid = asText(first.owner, '');
+          setAccount((prev) => {
+            const isDefaultPlaceholder = prev.displayName === DEFAULT_ACCOUNT.displayName;
+            const nextDisplay = isDefaultPlaceholder && realOwner ? realOwner : prev.displayName;
+            const nextNsid = prev.nsid === DEFAULT_ACCOUNT.nsid && realNsid ? realNsid : prev.nsid;
+            const nextUser =
+              prev.username === DEFAULT_ACCOUNT.username && realOwner
+                ? realOwner.toLowerCase().replace(/\s+/g, '_')
+                : prev.username;
+            if (
+              nextDisplay === prev.displayName &&
+              nextNsid === prev.nsid &&
+              nextUser === prev.username
+            ) {
+              return prev;
+            }
+            return { ...prev, displayName: nextDisplay, username: nextUser, nsid: nextNsid };
+          });
+        }
+
         setPhotos(normalized);
         setPageInfo({
           page: Number(container.page || 1),
@@ -1235,7 +1283,7 @@ export default function App() {
 
     loadLivePhotos();
     return () => controller.abort();
-  }, [dataMode, proxyUrl, account, selectedAlbum]);
+  }, [dataMode, proxyUrl, selectedAlbum]);
 
   const handleLoadMore = useCallback(async () => {
     if (dataMode !== 'live' || !proxyUrl || loadingMore) return;
