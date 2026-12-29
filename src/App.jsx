@@ -487,6 +487,397 @@ function readFiltersFromURL() {
 }
 
 /**
+ * Helpers for TagMyPhoto-style Roster & canonical tag management
+ */
+const DEFAULT_ROSTERS = [
+  {
+    id: 'default-roster',
+    name: 'My Roster',
+    entries: [],
+  },
+];
+
+function cleanCanonicalTag(raw = '') {
+  return String(raw).trim().replace(/^#+/, '').replace(/\s+/g, ' ');
+}
+
+function parseRosterLines(text = '') {
+  const results = [];
+  const lines = String(text).split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    // Support TSV (Excel/Sheets), CSV, or plain name
+    const parts = line.includes('\t')
+      ? line.split('\t')
+      : line.includes(',')
+        ? line.split(',')
+        : null;
+    if (parts && parts.length >= 2) {
+      const first = parts[0].trim().replace(/^#+/, '');
+      const second = parts.slice(1).join(' ').trim();
+      // Detect whether column 1 is a jersey number or name
+      if (/^\d+[a-zA-Z]?$/.test(first) && second) {
+        results.push({ number: first, name: cleanCanonicalTag(second) });
+      } else if (/^\d+[a-zA-Z]?$/.test(second) && first) {
+        results.push({ number: second, name: cleanCanonicalTag(first) });
+      } else {
+        results.push({ number: '', name: cleanCanonicalTag(`${first} ${second}`) });
+      }
+    } else {
+      const match = line.match(/^#?(\d+[a-zA-Z]?)\s+(.+)$/);
+      if (match) {
+        results.push({ number: match[1], name: cleanCanonicalTag(match[2]) });
+      } else {
+        results.push({ number: '', name: cleanCanonicalTag(line) });
+      }
+    }
+  }
+  return results.filter((e) => e.name);
+}
+
+/**
+ * Manage Roster Modal (Manual, CSV/TSV, JSON) modeled after TagMyPhoto Express
+ */
+function RosterManagerModal({
+  isOpen,
+  onClose,
+  rosters,
+  activeRosterId,
+  onSelectRoster,
+  onSaveRosters,
+}) {
+  const [tab, setTab] = useState('manual');
+  const [draftRosters, setDraftRosters] = useState(rosters);
+  const [selectedId, setSelectedId] = useState(activeRosterId);
+  const [newRosterName, setNewRosterName] = useState('');
+  const [entryNum, setEntryNum] = useState('');
+  const [entryName, setEntryName] = useState('');
+  const [csvText, setCsvText] = useState('');
+  const [jsonText, setJsonText] = useState('');
+  const [feedback, setFeedback] = useState('');
+
+  useEffect(() => {
+    if (isOpen) {
+      setDraftRosters(rosters);
+      setSelectedId(activeRosterId);
+      setJsonText(JSON.stringify(rosters, null, 2));
+      setFeedback('');
+    }
+  }, [isOpen, rosters, activeRosterId]);
+
+  if (!isOpen) return null;
+
+  const activeRoster =
+    draftRosters.find((r) => r.id === selectedId) || draftRosters[0] || DEFAULT_ROSTERS[0];
+
+  const updateActiveEntries = (updater) => {
+    setDraftRosters((prev) =>
+      prev.map((r) =>
+        r.id === activeRoster.id ? { ...r, entries: updater(r.entries || []) } : r
+      )
+    );
+  };
+
+  const handleAddManual = (e) => {
+    e.preventDefault();
+    const name = cleanCanonicalTag(entryName);
+    if (!name) return;
+    const number = entryNum.trim().replace(/^#+/, '');
+    updateActiveEntries((entries) => {
+      if (entries.some((item) => item.name.toLowerCase() === name.toLowerCase())) {
+        return entries;
+      }
+      return [...entries, { number, name }];
+    });
+    setEntryNum('');
+    setEntryName('');
+    setFeedback(`Added "${name}"`);
+  };
+
+  const handleRemoveEntry = (name) => {
+    updateActiveEntries((entries) => entries.filter((item) => item.name !== name));
+  };
+
+  const handleImportCsv = () => {
+    const parsed = parseRosterLines(csvText);
+    if (parsed.length === 0) {
+      setFeedback('No valid names found. Paste one per line (or "12, Jane Doe").');
+      return;
+    }
+    updateActiveEntries((entries) => {
+      const map = new Map(entries.map((item) => [item.name.toLowerCase(), item]));
+      for (const item of parsed) {
+        map.set(item.name.toLowerCase(), item);
+      }
+      return Array.from(map.values());
+    });
+    setCsvText('');
+    setFeedback(`Imported ${parsed.length} roster entries into "${activeRoster.name}".`);
+  };
+
+  const handleCreateRoster = () => {
+    const name = newRosterName.trim();
+    if (!name) return;
+    const id = `roster-${Date.now()}`;
+    setDraftRosters((prev) => [...prev, { id, name, entries: [] }]);
+    setSelectedId(id);
+    setNewRosterName('');
+    setFeedback(`Created roster "${name}".`);
+  };
+
+  const handleDeleteRoster = () => {
+    if (draftRosters.length <= 1) return;
+    const remaining = draftRosters.filter((r) => r.id !== activeRoster.id);
+    setDraftRosters(remaining);
+    setSelectedId(remaining[0].id);
+  };
+
+  const handleImportJson = () => {
+    try {
+      const parsed = JSON.parse(jsonText);
+      if (!Array.isArray(parsed) || parsed.length === 0) {
+        throw new Error('JSON must be a non-empty array of rosters.');
+      }
+      const cleaned = parsed.map((r, i) => ({
+        id: String(r.id || `roster-${Date.now()}-${i}`),
+        name: String(r.name || `Roster ${i + 1}`),
+        entries: Array.isArray(r.entries)
+          ? r.entries
+              .map((e) =>
+                typeof e === 'string'
+                  ? { number: '', name: cleanCanonicalTag(e) }
+                  : { number: String(e.number || ''), name: cleanCanonicalTag(e.name || '') }
+              )
+              .filter((e) => e.name)
+          : [],
+      }));
+      setDraftRosters(cleaned);
+      setSelectedId(cleaned[0].id);
+      setFeedback(`Loaded ${cleaned.length} roster(s) from JSON.`);
+    } catch (err) {
+      setFeedback(`Invalid JSON: ${err.message}`);
+    }
+  };
+
+  const handleSave = () => {
+    onSaveRosters(draftRosters);
+    onSelectRoster(selectedId);
+    onClose();
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-sm"
+      role="dialog"
+      aria-modal="true"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-xl bg-white rounded-2xl shadow-2xl border border-slate-200 p-5 sm:p-6 space-y-4 max-h-[90vh] flex flex-col"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <h3 className="text-lg font-semibold text-slate-900">Manage Rosters &amp; Tag Lists</h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Keep player names standardized for one-click tagging and autocomplete. Saved locally in this browser.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Roster Selector + New Roster */}
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={activeRoster.id}
+            onChange={(e) => setSelectedId(e.target.value)}
+            className="text-xs font-medium px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 text-slate-800"
+          >
+            {draftRosters.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.name} ({r.entries.length})
+              </option>
+            ))}
+          </select>
+          <input
+            type="text"
+            value={newRosterName}
+            onChange={(e) => setNewRosterName(e.target.value)}
+            placeholder="New roster (e.g., Wrestling)"
+            className="flex-1 min-w-[140px] text-xs px-3 py-2 rounded-xl border border-slate-200"
+          />
+          <button
+            type="button"
+            onClick={handleCreateRoster}
+            className="text-xs font-medium px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 cursor-pointer"
+          >
+            + Add Roster
+          </button>
+          {draftRosters.length > 1 && (
+            <button
+              type="button"
+              onClick={handleDeleteRoster}
+              className="text-xs font-medium px-2.5 py-2 rounded-xl text-rose-600 hover:bg-rose-50 cursor-pointer"
+            >
+              Delete
+            </button>
+          )}
+        </div>
+
+        {/* Tabs */}
+        <div className="flex items-center gap-1 border-b border-slate-200">
+          {[
+            { id: 'manual', label: 'Manual' },
+            { id: 'csv', label: 'CSV / TSV' },
+            { id: 'json', label: 'JSON Backup' },
+          ].map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => {
+                setTab(t.id);
+                if (t.id === 'json') setJsonText(JSON.stringify(draftRosters, null, 2));
+              }}
+              className={`text-xs font-medium px-3.5 py-2 border-b-2 transition cursor-pointer ${
+                tab === t.id
+                  ? 'border-slate-900 text-slate-900'
+                  : 'border-transparent text-slate-500 hover:text-slate-700'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Tab Body */}
+        <div className="flex-1 overflow-y-auto space-y-3 min-h-[180px]">
+          {tab === 'manual' && (
+            <>
+              <form onSubmit={handleAddManual} className="flex items-center gap-2">
+                <input
+                  type="text"
+                  value={entryNum}
+                  onChange={(e) => setEntryNum(e.target.value)}
+                  placeholder="#"
+                  className="w-16 text-xs px-2.5 py-2 rounded-xl border border-slate-200"
+                />
+                <input
+                  type="text"
+                  value={entryName}
+                  onChange={(e) => setEntryName(e.target.value)}
+                  placeholder="Player name (e.g., Jane Doe)"
+                  className="flex-1 text-xs px-3 py-2 rounded-xl border border-slate-200"
+                />
+                <button
+                  type="submit"
+                  className="text-xs font-medium px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white cursor-pointer"
+                >
+                  Add
+                </button>
+              </form>
+
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {activeRoster.entries.length === 0 ? (
+                  <p className="text-xs text-slate-400">No entries yet. Add a player above or paste a list in CSV / TSV.</p>
+                ) : (
+                  activeRoster.entries.map((entry) => (
+                    <span
+                      key={entry.name}
+                      className="inline-flex items-center gap-1.5 text-xs px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 text-slate-700"
+                    >
+                      {entry.number && <span className="font-mono text-slate-400">#{entry.number}</span>}
+                      <span>{entry.name}</span>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveEntry(entry.name)}
+                        className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))
+                )}
+              </div>
+            </>
+          )}
+
+          {tab === 'csv' && (
+            <div className="space-y-2">
+              <p className="text-xs text-slate-500">
+                Paste straight from Excel, Google Sheets, or a roster page—one per line (e.g.{' '}
+                <code className="bg-slate-100 px-1 rounded">12, Jane Doe</code> or just{' '}
+                <code className="bg-slate-100 px-1 rounded">Jane Doe</code>).
+              </p>
+              <textarea
+                rows={7}
+                value={csvText}
+                onChange={(e) => setCsvText(e.target.value)}
+                placeholder={'12, Jane Doe\n24, John Smith\nHead Coach'}
+                className="w-full text-xs font-mono p-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
+              />
+              <button
+                type="button"
+                onClick={handleImportCsv}
+                className="text-xs font-medium px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white cursor-pointer"
+              >
+                Import into {activeRoster.name}
+              </button>
+            </div>
+          )}
+
+          {tab === 'json' && (
+            <div className="space-y-2">
+              <p className="text-xs text-slate-500">
+                Copy this JSON to share rosters with teammates, or paste a backup and click Import.
+              </p>
+              <textarea
+                rows={8}
+                value={jsonText}
+                onChange={(e) => setJsonText(e.target.value)}
+                className="w-full text-[11px] font-mono p-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-slate-900/10"
+              />
+              <button
+                type="button"
+                onClick={handleImportJson}
+                className="text-xs font-medium px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 cursor-pointer"
+              >
+                Import JSON
+              </button>
+            </div>
+          )}
+        </div>
+
+        {feedback && <p className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1.5">{feedback}</p>}
+
+        <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+          <button
+            type="button"
+            onClick={onClose}
+            className="text-xs font-medium px-3.5 py-2 rounded-xl text-slate-600 hover:bg-slate-100 cursor-pointer"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={handleSave}
+            className="text-xs font-medium px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white cursor-pointer"
+          >
+            Save Rosters
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/**
  * Photo Detail, Tag Manager, Download-by-Title & Share-with-Attribution Modal
  */
 function PhotoModal({
@@ -498,27 +889,94 @@ function PhotoModal({
   onRemoveTag,
   onEditTag,
   onDownload,
-  downloadStatus
+  downloadStatus,
+  rosters = DEFAULT_ROSTERS,
+  activeRosterId = 'default-roster',
+  onSelectRoster,
+  onOpenRosterManager,
+  allTags = [],
+  onPrevPhoto,
+  onNextPhoto,
 }) {
   const [activeTab, setActiveTab] = useState('plain');
   const [copiedKey, setCopiedKey] = useState(null);
   const [newTagInput, setNewTagInput] = useState('');
   const [editingTag, setEditingTag] = useState(null);
   const [editingValue, setEditingValue] = useState('');
+  const [activeSuggestionIdx, setActiveSuggestionIdx] = useState(0);
+
+  const activeRoster = useMemo(
+    () => rosters.find((r) => r.id === activeRosterId) || rosters[0] || DEFAULT_ROSTERS[0],
+    [rosters, activeRosterId]
+  );
+
+  const photoTagSet = useMemo(
+    () => new Set(photo.tags.map((t) => t.toLowerCase())),
+    [photo.tags]
+  );
+
+  const suggestions = useMemo(() => {
+    const q = newTagInput.trim().toLowerCase().replace(/^#+/, '');
+    if (!q) return [];
+    const seen = new Set();
+    const out = [];
+    for (const entry of activeRoster.entries || []) {
+      const numMatch = entry.number && entry.number.toLowerCase().includes(q);
+      const nameMatch = entry.name.toLowerCase().includes(q);
+      if ((numMatch || nameMatch) && !photoTagSet.has(entry.name.toLowerCase())) {
+        const key = entry.name.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push({ tag: entry.name, number: entry.number, source: 'roster' });
+        }
+      }
+    }
+    for (const t of allTags) {
+      const tagName = typeof t === 'string' ? t : t.tag;
+      const key = tagName.toLowerCase();
+      if (key.includes(q) && !photoTagSet.has(key) && !seen.has(key)) {
+        seen.add(key);
+        out.push({ tag: tagName, number: '', source: 'existing' });
+      }
+    }
+    return out.slice(0, 8);
+  }, [newTagInput, activeRoster, allTags, photoTagSet]);
+
+  const alsoTagged = useMemo(() => {
+    const rosterSet = new Set((activeRoster.entries || []).map((e) => e.name.toLowerCase()));
+    return allTags
+      .map((t) => (typeof t === 'string' ? t : t.tag))
+      .filter((t) => !photoTagSet.has(t.toLowerCase()) && !rosterSet.has(t.toLowerCase()))
+      .slice(0, 12);
+  }, [allTags, photoTagSet, activeRoster]);
+
+  useEffect(() => {
+    setActiveSuggestionIdx(0);
+  }, [newTagInput]);
 
   useEffect(() => {
     const handleKeyDown = (e) => {
+      const tagName = e.target?.tagName;
+      const isTyping = tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT';
       if (e.key === 'Escape') {
         if (editingTag) {
           setEditingTag(null);
+        } else if (newTagInput) {
+          setNewTagInput('');
         } else {
           onClose();
         }
+      } else if (!isTyping && e.key === 'ArrowLeft' && onPrevPhoto) {
+        e.preventDefault();
+        onPrevPhoto();
+      } else if (!isTyping && e.key === 'ArrowRight' && onNextPhoto) {
+        e.preventDefault();
+        onNextPhoto();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClose, editingTag]);
+  }, [onClose, editingTag, newTagInput, onPrevPhoto, onNextPhoto]);
 
   const licenseMeta = getLicenseMeta(photo.licenseId);
   const sanitizedName = sanitizeFilename(photo.title, photo.id);
@@ -548,7 +1006,17 @@ function PhotoModal({
 
   const handleAddTagSubmit = (e) => {
     e.preventDefault();
-    const cleaned = newTagInput.trim().toLowerCase().replace(/^#+/, '').replace(/\s+/g, '-');
+    if (suggestions.length > 0 && newTagInput.trim()) {
+      const chosen = suggestions[Math.min(activeSuggestionIdx, suggestions.length - 1)];
+      // If user typed just a jersey number or partial match, auto-use the canonical roster tag
+      const isNumericQuery = /^#?\d+[a-zA-Z]?$/.test(newTagInput.trim());
+      if (isNumericQuery || chosen.tag.toLowerCase() === newTagInput.trim().toLowerCase()) {
+        onAddTag(photo.id, chosen.tag);
+        setNewTagInput('');
+        return;
+      }
+    }
+    const cleaned = cleanCanonicalTag(newTagInput);
     if (!cleaned) return;
     onAddTag(photo.id, cleaned);
     setNewTagInput('');
@@ -560,7 +1028,7 @@ function PhotoModal({
   };
 
   const commitEditTag = (oldTag) => {
-    const cleaned = editingValue.trim().toLowerCase().replace(/^#+/, '').replace(/\s+/g, '-');
+    const cleaned = cleanCanonicalTag(editingValue);
     if (cleaned && cleaned !== oldTag) {
       onEditTag(photo.id, oldTag, cleaned);
     }
@@ -783,22 +1251,156 @@ function PhotoModal({
                 )}
               </div>
 
-              <form onSubmit={handleAddTagSubmit} className="flex items-center gap-2">
-                <input
-                  type="text"
-                  value={newTagInput}
-                  onChange={(e) => setNewTagInput(e.target.value)}
-                  placeholder="Add a new tag..."
-                  className="flex-1 text-xs px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10 focus:border-slate-400"
-                />
-                <button
-                  type="submit"
-                  className="inline-flex items-center gap-1 text-xs font-medium px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 transition cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Add
-                </button>
-              </form>
+              <div className="relative">
+                <form onSubmit={handleAddTagSubmit} className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={newTagInput}
+                    onChange={(e) => setNewTagInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (suggestions.length === 0) return;
+                      if (e.key === 'ArrowDown') {
+                        e.preventDefault();
+                        setActiveSuggestionIdx((i) => (i + 1) % suggestions.length);
+                      } else if (e.key === 'ArrowUp') {
+                        e.preventDefault();
+                        setActiveSuggestionIdx((i) => (i - 1 + suggestions.length) % suggestions.length);
+                      }
+                    }}
+                    placeholder="Type jersey #, player name, or tag..."
+                    className="flex-1 text-xs px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10 focus:border-slate-400"
+                  />
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1 text-xs font-medium px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 transition cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add
+                  </button>
+                </form>
+
+                {suggestions.length > 0 && (
+                  <div className="absolute left-0 right-14 top-full mt-1 z-20 bg-white border border-slate-200 rounded-xl shadow-lg py-1 max-h-48 overflow-y-auto">
+                    {suggestions.map((s, idx) => (
+                      <button
+                        key={s.tag}
+                        type="button"
+                        onClick={() => {
+                          onAddTag(photo.id, s.tag);
+                          setNewTagInput('');
+                        }}
+                        className={`w-full text-left px-3 py-1.5 text-xs flex items-center justify-between gap-2 cursor-pointer ${
+                          idx === activeSuggestionIdx ? 'bg-slate-100 text-slate-900' : 'text-slate-700 hover:bg-slate-50'
+                        }`}
+                      >
+                        <span className="truncate">
+                          {s.number && <span className="font-mono text-slate-400 mr-1.5">#{s.number}</span>}
+                          {s.tag}
+                        </span>
+                        <span className="text-[10px] text-slate-400 shrink-0">
+                          {s.source === 'roster' ? 'Roster' : 'Existing'}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* TagMyPhoto-style Roster Quick-Picks */}
+              <div className="pt-2 border-t border-slate-100 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <select
+                      value={activeRoster.id}
+                      onChange={(e) => onSelectRoster?.(e.target.value)}
+                      className="text-[11px] font-medium px-2 py-1 rounded-lg border border-slate-200 bg-slate-50 text-slate-700 max-w-[160px]"
+                    >
+                      {rosters.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name} ({r.entries.length})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => onOpenRosterManager?.()}
+                      className="text-[11px] font-medium text-indigo-600 hover:text-indigo-800 cursor-pointer shrink-0"
+                    >
+                      Manage Roster
+                    </button>
+                  </div>
+                  {(onPrevPhoto || onNextPhoto) && (
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={onPrevPhoto}
+                        disabled={!onPrevPhoto}
+                        className="text-[11px] px-2 py-1 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                      >
+                        ← Prev
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onNextPhoto}
+                        disabled={!onNextPhoto}
+                        className="text-[11px] px-2 py-1 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                      >
+                        Next →
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {activeRoster.entries.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pr-1">
+                    {activeRoster.entries.map((entry) => {
+                      const isTagged = photoTagSet.has(entry.name.toLowerCase());
+                      return (
+                        <button
+                          key={entry.name}
+                          type="button"
+                          onClick={() =>
+                            isTagged ? onRemoveTag(photo.id, entry.name) : onAddTag(photo.id, entry.name)
+                          }
+                          className={`inline-flex items-center gap-1 text-[11px] px-2 py-1 rounded-lg border transition cursor-pointer ${
+                            isTagged
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 font-medium'
+                              : 'bg-white text-slate-700 border-slate-200 hover:border-slate-400'
+                          }`}
+                        >
+                          {isTagged && <Check className="w-3 h-3" />}
+                          {entry.number && <span className="font-mono text-slate-400">#{entry.number}</span>}
+                          <span>{entry.name}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-slate-400">
+                    No players in this roster yet. Click <button type="button" onClick={() => onOpenRosterManager?.()} className="underline text-slate-600 cursor-pointer">Manage Roster</button> to add or paste CSV/TSV names.
+                  </p>
+                )}
+
+                {alsoTagged.length > 0 && (
+                  <div className="space-y-1 pt-1">
+                    <span className="text-[10px] font-medium uppercase tracking-wider text-slate-400">
+                      Also tagged
+                    </span>
+                    <div className="flex flex-wrap gap-1">
+                      {alsoTagged.map((t) => (
+                        <button
+                          key={t}
+                          type="button"
+                          onClick={() => onAddTag(photo.id, t)}
+                          className="text-[10px] px-2 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-600 cursor-pointer"
+                        >
+                          + {t}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
 
               <p className="text-[11px] text-slate-400 flex items-start gap-1.5 leading-snug">
                 <Lock className="w-3 h-3 shrink-0 mt-0.5" />
@@ -1106,10 +1708,37 @@ export default function App() {
   // UI state
   const [activePhotoId, setActivePhotoId] = useState(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [rosterManagerOpen, setRosterManagerOpen] = useState(false);
+  const [rosters, setRosters] = useState(() => {
+    try {
+      const raw = window.localStorage.getItem('flickr_gallery_rosters');
+      const parsed = raw ? JSON.parse(raw) : null;
+      return Array.isArray(parsed) && parsed.length > 0 ? parsed : DEFAULT_ROSTERS;
+    } catch {
+      return DEFAULT_ROSTERS;
+    }
+  });
+  const [activeRosterId, setActiveRosterId] = useState(() => {
+    try {
+      return window.localStorage.getItem('flickr_gallery_active_roster') || 'default-roster';
+    } catch {
+      return 'default-roster';
+    }
+  });
   const [copiedViewLink, setCopiedViewLink] = useState(false);
   const [downloadStatuses, setDownloadStatuses] = useState({});
   const [toastMessage, setToastMessage] = useState('');
 
+
+  // Persist rosters & active roster in localStorage
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('flickr_gallery_rosters', JSON.stringify(rosters));
+      window.localStorage.setItem('flickr_gallery_active_roster', activeRosterId);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [rosters, activeRosterId]);
 
   // Persist account & data source choice in localStorage
   useEffect(() => {
@@ -1417,7 +2046,7 @@ export default function App() {
 
   const handleAddTag = useCallback((photoId, tag) => {
     const target = photos.find((p) => p.id === photoId);
-    if (!target || target.tags.includes(tag)) return;
+    if (!target || target.tags.some((t) => t.toLowerCase() === tag.toLowerCase())) return;
     const prevTags = target.tags;
     const nextTags = [...prevTags, tag];
 
@@ -1431,7 +2060,7 @@ export default function App() {
     const target = photos.find((p) => p.id === photoId);
     if (!target) return;
     const prevTags = target.tags;
-    const nextTags = prevTags.filter((t) => t !== tagToRemove);
+    const nextTags = prevTags.filter((t) => t.toLowerCase() !== tagToRemove.toLowerCase());
 
     setPhotos((prev) =>
       prev.map((p) => (p.id === photoId ? { ...p, tags: nextTags } : p))
@@ -2005,10 +2634,34 @@ export default function App() {
           onEditTag={handleEditTag}
           onDownload={handleDownload}
           downloadStatus={downloadStatuses[activePhoto.id]}
+          rosters={rosters}
+          activeRosterId={activeRosterId}
+          onSelectRoster={setActiveRosterId}
+          onOpenRosterManager={() => setRosterManagerOpen(true)}
+          allTags={allTags}
+          onPrevPhoto={(() => {
+            const idx = filteredPhotos.findIndex((p) => p.id === activePhoto.id);
+            return idx > 0 ? () => setActivePhotoId(filteredPhotos[idx - 1].id) : null;
+          })()}
+          onNextPhoto={(() => {
+            const idx = filteredPhotos.findIndex((p) => p.id === activePhoto.id);
+            return idx >= 0 && idx < filteredPhotos.length - 1
+              ? () => setActivePhotoId(filteredPhotos[idx + 1].id)
+              : null;
+          })()}
         />
       )}
 
       {/* Designated Account & Live Proxy Settings Modal */}
+      <RosterManagerModal
+        isOpen={rosterManagerOpen}
+        onClose={() => setRosterManagerOpen(false)}
+        rosters={rosters}
+        activeRosterId={activeRosterId}
+        onSelectRoster={setActiveRosterId}
+        onSaveRosters={setRosters}
+      />
+
       <AccountSettingsModal
         isOpen={settingsOpen}
         onClose={() => setSettingsOpen(false)}
