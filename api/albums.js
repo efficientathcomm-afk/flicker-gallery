@@ -40,7 +40,7 @@ export default async function handler(req, res) {
 
   const params = {
     method: "flickr.photosets.getList",
-    user_id: hasOAuth ? "me" : userId,
+    user_id: userId,
     format: "json",
     nojsoncallback: "1",
     per_page: "500",
