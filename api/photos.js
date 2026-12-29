@@ -41,7 +41,7 @@ export default async function handler(req, res) {
   const {
     album = "",
     page = "1",
-    perPage = "200",
+    perPage = "500",
   } = req.query;
 
   const isAlbum = Boolean(album && album !== "all");
@@ -58,7 +58,7 @@ export default async function handler(req, res) {
     format: "json",
     nojsoncallback: "1",
     page: String(page),
-    per_page: String(Math.min(Number(perPage) || 200, 500)),
+    per_page: String(Math.min(Number(perPage) || 500, 500)),
     extras: "date_taken,tags,license,url_m,url_l,url_o,o_dims,description,owner_name,views",
     ...(isAlbum ? { photoset_id: String(album) } : {}),
   };
