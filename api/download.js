@@ -18,9 +18,10 @@ export default async function handler(req, res) {
   }
 
   const safeTitle = String(title)
-    .replace(/[^a-zA-Z0-9-_ ]+/g, "")
+    .replace(/[\u0000-\u001f\\/:*?"<>|]+/g, "")
+    .replace(/\s+/g, " ")
     .trim()
-    .replace(/\s+/g, "-") || "flickr-photo";
+    .replace(/^[. ]+|[. ]+$/g, "") || "flickr-photo";
 
   try {
     const imgRes = await fetch(parsed.toString());
