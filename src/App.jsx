@@ -330,6 +330,33 @@ function asText(value, fallback = '') {
   return String(value);
 }
 
+function normalizeFlickrPhoto(p, selectedAlbum, account) {
+  const w = Number(p.o_width || p.width_l || p.width_m || 4);
+  const h = Number(p.o_height || p.height_l || p.height_m || 3);
+  let orientation = 'landscape';
+  if (Math.abs(w - h) / Math.max(w, h) < 0.08) orientation = 'square';
+  else if (h > w) orientation = 'portrait';
+
+  const licenseMeta = getLicenseMeta(p.license ?? '0');
+  return {
+    id: String(p.id),
+    albumId: selectedAlbum !== 'all' ? selectedAlbum : (p.album_id || ''),
+    title: asText(p.title, 'Untitled Photo') || 'Untitled Photo',
+    description: asText(p.description, ''),
+    ownerName: asText(p.ownername, account.displayName) || account.displayName,
+    dateTaken: asText(p.datetaken, '').slice(0, 10) || '',
+    tags: p.tags ? asText(p.tags, '').split(/\s+/).filter(Boolean) : [],
+    licenseId: String(p.license ?? '0'),
+    licenseLabel: licenseMeta.short,
+    orientation,
+    dimensions: p.o_width && p.o_height ? `${p.o_width} × ${p.o_height}` : 'Standard',
+    imageUrl: p.url_l || p.url_m || `https://live.staticflickr.com/${p.server}/${p.id}_${p.secret}_b.jpg`,
+    originalUrl: p.url_o || '',
+    flickrUrl: `https://www.flickr.com/photos/${account.nsid || account.username}/${p.id}`,
+    views: Number(p.views || 0),
+  };
+}
+
 function getApiBase(photosEndpoint = '/api/photos') {
   const trimmed = String(photosEndpoint || '/api/photos').trim();
   if (!trimmed || trimmed.startsWith('/')) {
@@ -1059,6 +1086,8 @@ export default function App() {
   const [albums, setAlbums] = useState(INITIAL_ALBUMS);
   const [photos, setPhotos] = useState(INITIAL_PHOTOS);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [pageInfo, setPageInfo] = useState({ page: 1, pages: 1, total: 0 });
   const [fetchError, setFetchError] = useState('');
 
   // UI state
@@ -1159,7 +1188,7 @@ export default function App() {
     return () => controller.abort();
   }, [dataMode, proxyUrl, account.nsid]);
 
-  // Live API Proxy fetch scoped to designated user account
+  // Live API Proxy fetch scoped to designated user account (500/page + Load More)
   useEffect(() => {
     if (dataMode !== 'live' || !proxyUrl) return;
     const controller = new AbortController();
@@ -1171,10 +1200,8 @@ export default function App() {
         const url = new URL(proxyUrl, window.location.origin);
         if (account.nsid) url.searchParams.set('user_id', account.nsid);
         if (selectedAlbum !== 'all') url.searchParams.set('album', selectedAlbum);
-        if (searchQuery.trim()) url.searchParams.set('q', searchQuery.trim());
-        if (selectedTags.length > 0) url.searchParams.set('tags', selectedTags.join(','));
-        if (dateFrom) url.searchParams.set('minDate', dateFrom);
-        if (dateTo) url.searchParams.set('maxDate', dateTo);
+        url.searchParams.set('page', '1');
+        url.searchParams.set('perPage', '500');
 
         const res = await fetch(url.toString(), { signal: controller.signal });
         if (!res.ok) throw new Error(`Proxy responded with HTTP ${res.status}`);
@@ -1185,35 +1212,14 @@ export default function App() {
 
         const container = data?.photoset || data?.photos || {};
         const rawList = container.photo || [];
-
-        const normalized = rawList.map((p) => {
-          const w = Number(p.o_width || p.width_l || p.width_m || 4);
-          const h = Number(p.o_height || p.height_l || p.height_m || 3);
-          let orientation = 'landscape';
-          if (Math.abs(w - h) / Math.max(w, h) < 0.08) orientation = 'square';
-          else if (h > w) orientation = 'portrait';
-
-          const licenseMeta = getLicenseMeta(p.license ?? '0');
-          return {
-            id: String(p.id),
-            albumId: selectedAlbum !== 'all' ? selectedAlbum : (p.album_id || ''),
-            title: asText(p.title, 'Untitled Photo') || 'Untitled Photo',
-            description: asText(p.description, ''),
-            ownerName: asText(p.ownername, account.displayName) || account.displayName,
-            dateTaken: asText(p.datetaken, '').slice(0, 10) || '',
-            tags: p.tags ? asText(p.tags, '').split(/\s+/).filter(Boolean) : [],
-            licenseId: String(p.license ?? '0'),
-            licenseLabel: licenseMeta.short,
-            orientation,
-            dimensions: p.o_width && p.o_height ? `${p.o_width} × ${p.o_height}` : 'Standard',
-            imageUrl: p.url_l || p.url_m || `https://live.staticflickr.com/${p.server}/${p.id}_${p.secret}_b.jpg`,
-            originalUrl: p.url_o || '',
-            flickrUrl: `https://www.flickr.com/photos/${account.nsid || account.username}/${p.id}`,
-            views: Number(p.views || 0),
-          };
-        });
+        const normalized = rawList.map((p) => normalizeFlickrPhoto(p, selectedAlbum, account));
 
         setPhotos(normalized);
+        setPageInfo({
+          page: Number(container.page || 1),
+          pages: Number(container.pages || 1),
+          total: Number(container.total || normalized.length),
+        });
       } catch (err) {
         if (err?.name !== 'AbortError') {
           setFetchError(err?.message || 'Unable to connect to live proxy endpoint.');
@@ -1225,7 +1231,48 @@ export default function App() {
 
     loadLivePhotos();
     return () => controller.abort();
-  }, [dataMode, proxyUrl, account, searchQuery, selectedAlbum, selectedTags, dateFrom, dateTo]);
+  }, [dataMode, proxyUrl, account, selectedAlbum]);
+
+  const handleLoadMore = useCallback(async () => {
+    if (dataMode !== 'live' || !proxyUrl || loadingMore) return;
+    if (pageInfo.page >= pageInfo.pages) return;
+
+    const nextPage = pageInfo.page + 1;
+    setLoadingMore(true);
+    setFetchError('');
+    try {
+      const url = new URL(proxyUrl, window.location.origin);
+      if (account.nsid) url.searchParams.set('user_id', account.nsid);
+      if (selectedAlbum !== 'all') url.searchParams.set('album', selectedAlbum);
+      url.searchParams.set('page', String(nextPage));
+      url.searchParams.set('perPage', '500');
+
+      const res = await fetch(url.toString());
+      if (!res.ok) throw new Error(`Proxy responded with HTTP ${res.status}`);
+      const data = await res.json();
+      if (data.stat && data.stat !== 'ok') {
+        throw new Error(data.message || 'Flickr API returned an error.');
+      }
+
+      const container = data?.photoset || data?.photos || {};
+      const rawList = container.photo || [];
+      const incoming = rawList.map((p) => normalizeFlickrPhoto(p, selectedAlbum, account));
+
+      setPhotos((prev) => {
+        const seen = new Set(prev.map((p) => p.id));
+        return [...prev, ...incoming.filter((p) => !seen.has(p.id))];
+      });
+      setPageInfo({
+        page: Number(container.page || nextPage),
+        pages: Number(container.pages || pageInfo.pages),
+        total: Number(container.total || pageInfo.total),
+      });
+    } catch (err) {
+      setFetchError(err?.message || 'Failed to load more photos.');
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [dataMode, proxyUrl, account, selectedAlbum, loadingMore, pageInfo]);
 
   // Extract sorted unique tags dynamically as user adds/edits/removes tags
   const allTags = useMemo(() => {
@@ -1861,6 +1908,28 @@ export default function App() {
               );
             })}
           </section>
+        )}
+
+        {dataMode === 'live' && photos.length > 0 && (
+          <div className="mt-8 flex flex-col items-center gap-3">
+            <p className="text-xs text-slate-500">
+              Loaded {photos.length.toLocaleString()} of {Math.max(pageInfo.total, photos.length).toLocaleString()} photos
+              {pageInfo.pages > 1 ? ` (Page ${pageInfo.page} of ${pageInfo.pages})` : ''}
+            </p>
+            {pageInfo.page < pageInfo.pages && (
+              <button
+                type="button"
+                onClick={handleLoadMore}
+                disabled={loadingMore}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-sm font-medium shadow-sm transition cursor-pointer"
+              >
+                {loadingMore && <Loader2 className="w-4 h-4 animate-spin" />}
+                {loadingMore
+                  ? 'Loading more photos…'
+                  : `Load More (${Math.max(0, pageInfo.total - photos.length).toLocaleString()} remaining)`}
+              </button>
+            )}
+          </div>
         )}
       </main>
 
