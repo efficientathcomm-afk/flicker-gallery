@@ -496,18 +496,24 @@ function readFiltersFromURL() {
       : [];
     const license = params.get('license') || 'all';
     const orientation = params.get('orientation') || 'all';
-    const album = params.get('album') || 'all';
+    const albumsParam = params.get('albums') || '';
+    const legacyAlbum = params.get('album') || '';
+    const albums = albumsParam
+      ? albumsParam.split(',').map((a) => a.trim()).filter((a) => a && a !== 'all')
+      : legacyAlbum && legacyAlbum !== 'all'
+        ? [legacyAlbum.trim()]
+        : [];
     const dateFrom = params.get('from') || '';
     const dateTo = params.get('to') || '';
     const sort = params.get('sort') || 'newest';
-    return { q, tags, license, orientation, album, dateFrom, dateTo, sort };
+    return { q, tags, license, orientation, albums, dateFrom, dateTo, sort };
   } catch {
     return {
       q: '',
       tags: [],
       license: 'all',
       orientation: 'all',
-      album: 'all',
+      albums: [],
       dateFrom: '',
       dateTo: '',
       sort: 'newest'
@@ -1765,7 +1771,10 @@ export default function App() {
   const [selectedTags, setSelectedTags] = useState(initialFilters.tags);
   const [selectedLicense, setSelectedLicense] = useState(initialFilters.license);
   const [selectedOrientation, setSelectedOrientation] = useState(initialFilters.orientation);
-  const [selectedAlbum, setSelectedAlbum] = useState(initialFilters.album);
+  const [selectedAlbums, setSelectedAlbums] = useState(initialFilters.albums);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [albumFilterQuery, setAlbumFilterQuery] = useState('');
+  const [tagFilterQuery, setTagFilterQuery] = useState('');
   const [dateFrom, setDateFrom] = useState(initialFilters.dateFrom);
   const [dateTo, setDateTo] = useState(initialFilters.dateTo);
   const [sortBy, setSortBy] = useState(initialFilters.sort);
@@ -1865,7 +1874,7 @@ export default function App() {
     try {
       const params = new URLSearchParams();
       if (searchQuery.trim()) params.set('q', searchQuery.trim());
-      if (selectedAlbum !== 'all') params.set('album', selectedAlbum);
+      if (selectedAlbums.length > 0) params.set('albums', selectedAlbums.join(','));
       if (selectedTags.length > 0) params.set('tags', selectedTags.join(','));
       if (selectedLicense !== 'all') params.set('license', selectedLicense);
       if (selectedOrientation !== 'all') params.set('orientation', selectedOrientation);
@@ -1879,7 +1888,7 @@ export default function App() {
     } catch {
       // Ignore in restricted history contexts
     }
-  }, [searchQuery, selectedAlbum, selectedTags, selectedLicense, selectedOrientation, dateFrom, dateTo, sortBy]);
+  }, [searchQuery, selectedAlbums, selectedTags, selectedLicense, selectedOrientation, dateFrom, dateTo, sortBy]);
 
   // Live API: fetch albums once when Live mode is enabled
   useEffect(() => {
@@ -1921,61 +1930,115 @@ export default function App() {
     return () => controller.abort();
   }, [dataMode, proxyUrl, account.nsid]);
 
-  // Live API Proxy fetch scoped to designated user account (500/page + Load More)
+  // Live API Proxy fetch scoped to designated user account (supports multi-album + 500/page)
+  const selectedAlbumsKey = selectedAlbums.join(',');
+
   useEffect(() => {
     if (dataMode !== 'live' || !proxyUrl) return;
     const controller = new AbortController();
+
+    const maybeAutoFillOwner = (rawList) => {
+      if (!rawList || rawList.length === 0) return;
+      const first = rawList[0];
+      const realOwner = asText(first.ownername, '');
+      const realNsid = asText(first.owner, '');
+      setAccount((prev) => {
+        const isDefaultPlaceholder = prev.displayName === DEFAULT_ACCOUNT.displayName;
+        const nextDisplay = isDefaultPlaceholder && realOwner ? realOwner : prev.displayName;
+        const nextNsid = prev.nsid === DEFAULT_ACCOUNT.nsid && realNsid ? realNsid : prev.nsid;
+        const nextUser =
+          prev.username === DEFAULT_ACCOUNT.username && realOwner
+            ? realOwner.toLowerCase().replace(/\s+/g, '_')
+            : prev.username;
+        if (
+          nextDisplay === prev.displayName &&
+          nextNsid === prev.nsid &&
+          nextUser === prev.username
+        ) {
+          return prev;
+        }
+        return { ...prev, displayName: nextDisplay, username: nextUser, nsid: nextNsid };
+      });
+    };
 
     const loadLivePhotos = async () => {
       setLoading(true);
       setFetchError('');
       try {
-        const url = new URL(proxyUrl, window.location.origin);
-        if (account.nsid) url.searchParams.set('user_id', account.nsid);
-        if (selectedAlbum !== 'all') url.searchParams.set('album', selectedAlbum);
-        url.searchParams.set('page', '1');
-        url.searchParams.set('perPage', '500');
+        if (selectedAlbums.length === 0) {
+          const url = new URL(proxyUrl, window.location.origin);
+          if (account.nsid) url.searchParams.set('user_id', account.nsid);
+          url.searchParams.set('page', '1');
+          url.searchParams.set('perPage', '500');
 
-        const res = await fetch(url.toString(), { signal: controller.signal });
-        if (!res.ok) throw new Error(`Proxy responded with HTTP ${res.status}`);
-        const data = await res.json();
-        if (data.stat && data.stat !== 'ok') {
-          throw new Error(data.message || 'Flickr API returned an error.');
-        }
+          const res = await fetch(url.toString(), { signal: controller.signal });
+          if (!res.ok) throw new Error(`Proxy responded with HTTP ${res.status}`);
+          const data = await res.json();
+          if (data.stat && data.stat !== 'ok') {
+            throw new Error(data.message || 'Flickr API returned an error.');
+          }
 
-        const container = data?.photoset || data?.photos || {};
-        const rawList = container.photo || [];
-        const normalized = rawList.map((p) => normalizeFlickrPhoto(p, selectedAlbum, account));
+          const container = data?.photoset || data?.photos || {};
+          const rawList = container.photo || [];
+          maybeAutoFillOwner(rawList);
+          const normalized = rawList.map((p) => normalizeFlickrPhoto(p, 'all', account));
 
-        if (rawList.length > 0) {
-          const first = rawList[0];
-          const realOwner = asText(first.ownername, '');
-          const realNsid = asText(first.owner, '');
-          setAccount((prev) => {
-            const isDefaultPlaceholder = prev.displayName === DEFAULT_ACCOUNT.displayName;
-            const nextDisplay = isDefaultPlaceholder && realOwner ? realOwner : prev.displayName;
-            const nextNsid = prev.nsid === DEFAULT_ACCOUNT.nsid && realNsid ? realNsid : prev.nsid;
-            const nextUser =
-              prev.username === DEFAULT_ACCOUNT.username && realOwner
-                ? realOwner.toLowerCase().replace(/\s+/g, '_')
-                : prev.username;
-            if (
-              nextDisplay === prev.displayName &&
-              nextNsid === prev.nsid &&
-              nextUser === prev.username
-            ) {
-              return prev;
+          setPhotos(normalized);
+          setPageInfo({
+            page: Number(container.page || 1),
+            pages: Number(container.pages || 1),
+            total: Number(container.total || normalized.length),
+          });
+        } else {
+          // Multi-album parallel fetch + deduplicate by photo ID (preserving all album memberships)
+          const responses = await Promise.all(
+            selectedAlbums.map(async (albumId) => {
+              const url = new URL(proxyUrl, window.location.origin);
+              if (account.nsid) url.searchParams.set('user_id', account.nsid);
+              url.searchParams.set('album', albumId);
+              url.searchParams.set('page', '1');
+              url.searchParams.set('perPage', '500');
+
+              const res = await fetch(url.toString(), { signal: controller.signal });
+              if (!res.ok) throw new Error(`Proxy responded with HTTP ${res.status}`);
+              const data = await res.json();
+              if (data.stat && data.stat !== 'ok') {
+                throw new Error(data.message || 'Flickr API returned an error.');
+              }
+              const container = data?.photoset || data?.photos || {};
+              return { albumId, container, rawList: container.photo || [] };
+            })
+          );
+
+          const merged = new Map();
+          let anyMorePages = false;
+          for (const { albumId, container, rawList } of responses) {
+            if (rawList.length > 0) maybeAutoFillOwner(rawList);
+            if (Number(container.pages || 1) > 1) anyMorePages = true;
+            for (const raw of rawList) {
+              const norm = normalizeFlickrPhoto(raw, albumId, account);
+              const existing = merged.get(norm.id);
+              if (existing) {
+                const nextIds = new Set([...(existing.albumIds || [existing.albumId]), albumId]);
+                existing.albumIds = Array.from(nextIds);
+              } else {
+                merged.set(norm.id, { ...norm, albumIds: [albumId] });
+              }
             }
-            return { ...prev, displayName: nextDisplay, username: nextUser, nsid: nextNsid };
+          }
+
+          const deduped = Array.from(merged.values());
+          setPhotos(deduped);
+          setPageInfo({
+            page: 1,
+            pages: selectedAlbums.length === 1 ? Number(responses[0].container.pages || 1) : 1,
+            total:
+              selectedAlbums.length === 1
+                ? Number(responses[0].container.total || deduped.length)
+                : deduped.length,
+            hasMorePerAlbum: anyMorePages && selectedAlbums.length > 1,
           });
         }
-
-        setPhotos(normalized);
-        setPageInfo({
-          page: Number(container.page || 1),
-          pages: Number(container.pages || 1),
-          total: Number(container.total || normalized.length),
-        });
       } catch (err) {
         if (err?.name !== 'AbortError') {
           setFetchError(err?.message || 'Unable to connect to live proxy endpoint.');
@@ -1987,19 +2050,21 @@ export default function App() {
 
     loadLivePhotos();
     return () => controller.abort();
-  }, [dataMode, proxyUrl, selectedAlbum]);
+  }, [dataMode, proxyUrl, selectedAlbumsKey]);
 
   const handleLoadMore = useCallback(async () => {
     if (dataMode !== 'live' || !proxyUrl || loadingMore) return;
+    if (selectedAlbums.length > 1) return;
     if (pageInfo.page >= pageInfo.pages) return;
 
+    const activeAlbumId = selectedAlbums.length === 1 ? selectedAlbums[0] : 'all';
     const nextPage = pageInfo.page + 1;
     setLoadingMore(true);
     setFetchError('');
     try {
       const url = new URL(proxyUrl, window.location.origin);
       if (account.nsid) url.searchParams.set('user_id', account.nsid);
-      if (selectedAlbum !== 'all') url.searchParams.set('album', selectedAlbum);
+      if (activeAlbumId !== 'all') url.searchParams.set('album', activeAlbumId);
       url.searchParams.set('page', String(nextPage));
       url.searchParams.set('perPage', '500');
 
@@ -2012,7 +2077,7 @@ export default function App() {
 
       const container = data?.photoset || data?.photos || {};
       const rawList = container.photo || [];
-      const incoming = rawList.map((p) => normalizeFlickrPhoto(p, selectedAlbum, account));
+      const incoming = rawList.map((p) => normalizeFlickrPhoto(p, activeAlbumId, account));
 
       setPhotos((prev) => {
         const seen = new Set(prev.map((p) => p.id));
@@ -2028,7 +2093,7 @@ export default function App() {
     } finally {
       setLoadingMore(false);
     }
-  }, [dataMode, proxyUrl, account, selectedAlbum, loadingMore, pageInfo]);
+  }, [dataMode, proxyUrl, account, selectedAlbums, loadingMore, pageInfo]);
 
   // Extract sorted unique tags dynamically as user adds/edits/removes tags
   const allTags = useMemo(() => {
@@ -2048,7 +2113,10 @@ export default function App() {
   const filteredPhotos = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const filtered = photos.filter((photo) => {
-      if (selectedAlbum !== 'all' && photo.albumId !== selectedAlbum) return false;
+      if (selectedAlbums.length > 0) {
+        const photoAlbums = Array.isArray(photo.albumIds) ? photo.albumIds : [photo.albumId];
+        if (!photoAlbums.some((id) => selectedAlbums.includes(id))) return false;
+      }
       if (selectedLicense !== 'all' && String(photo.licenseId) !== String(selectedLicense)) return false;
       if (selectedOrientation !== 'all' && photo.orientation !== selectedOrientation) return false;
       if (dateFrom && photo.dateTaken < dateFrom) return false;
@@ -2090,7 +2158,7 @@ export default function App() {
           return b.dateTaken.localeCompare(a.dateTaken);
       }
     });
-  }, [photos, searchQuery, selectedAlbum, selectedTags, selectedLicense, selectedOrientation, dateFrom, dateTo, sortBy, albumMap]);
+  }, [photos, searchQuery, selectedAlbums, selectedTags, selectedLicense, selectedOrientation, dateFrom, dateTo, sortBy, albumMap]);
 
   // Tag Management handlers (syncs to Flickr via /api/tags in Live mode)
   const syncTagsToFlickr = useCallback(async (photoId, nextTags, prevTags, successMessage) => {
@@ -2181,26 +2249,35 @@ export default function App() {
     );
   }, []);
 
+  const toggleAlbum = useCallback((albumId) => {
+    setSelectedAlbums((prev) =>
+      prev.includes(albumId) ? prev.filter((id) => id !== albumId) : [...prev, albumId]
+    );
+  }, []);
+
   const resetAllFilters = useCallback(() => {
     setSearchQuery('');
-    setSelectedAlbum('all');
+    setSelectedAlbums([]);
     setSelectedTags([]);
     setSelectedLicense('all');
     setSelectedOrientation('all');
     setDateFrom('');
     setDateTo('');
     setSortBy('newest');
+    setAlbumFilterQuery('');
+    setTagFilterQuery('');
   }, []);
 
+  const activeFilterCount =
+    selectedAlbums.length +
+    selectedTags.length +
+    (selectedLicense !== 'all' ? 1 : 0) +
+    (selectedOrientation !== 'all' ? 1 : 0) +
+    (dateFrom ? 1 : 0) +
+    (dateTo ? 1 : 0);
+
   const hasActiveFilters =
-    Boolean(searchQuery.trim()) ||
-    selectedAlbum !== 'all' ||
-    selectedTags.length > 0 ||
-    selectedLicense !== 'all' ||
-    selectedOrientation !== 'all' ||
-    Boolean(dateFrom) ||
-    Boolean(dateTo) ||
-    sortBy !== 'newest';
+    Boolean(searchQuery.trim()) || activeFilterCount > 0 || sortBy !== 'newest';
 
   const handleCopyFilteredViewLink = async () => {
     const ok = await copyToClipboard(window.location.href);
@@ -2210,7 +2287,256 @@ export default function App() {
     }
   };
 
-  const activeAlbumObj = selectedAlbum !== 'all' ? albumMap.get(selectedAlbum) : null;
+  const activeAlbumObjs = useMemo(
+    () => selectedAlbums.map((id) => albumMap.get(id)).filter(Boolean),
+    [selectedAlbums, albumMap]
+  );
+
+  const visibleAlbums = useMemo(() => {
+    const q = albumFilterQuery.trim().toLowerCase();
+    if (!q) return albumsWithCounts;
+    return albumsWithCounts.filter((a) => a.title.toLowerCase().includes(q));
+  }, [albumsWithCounts, albumFilterQuery]);
+
+  const visibleTags = useMemo(() => {
+    const q = tagFilterQuery.trim().toLowerCase();
+    if (!q) return allTags;
+    return allTags.filter(({ tag }) => tag.toLowerCase().includes(q));
+  }, [allTags, tagFilterQuery]);
+
+  const filterRailContent = (
+    <div className="space-y-5">
+      {/* Rail Header */}
+      <div className="flex items-center justify-between">
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-500">
+          <SlidersHorizontal className="w-3.5 h-3.5" />
+          Filters
+          {activeFilterCount > 0 && (
+            <span className="ml-1 inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-slate-900 text-white text-[10px] font-semibold">
+              {activeFilterCount}
+            </span>
+          )}
+        </span>
+        {activeFilterCount > 0 && (
+          <button
+            type="button"
+            onClick={resetAllFilters}
+            className="text-[11px] font-medium text-rose-600 hover:text-rose-700 cursor-pointer"
+          >
+            Clear all
+          </button>
+        )}
+      </div>
+
+      {/* Multi-Select Albums */}
+      <div className="space-y-2 pt-3 border-t border-slate-100">
+        <div className="flex items-center justify-between">
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+            <FolderOpen className="w-3.5 h-3.5 text-slate-400" />
+            Albums
+            {selectedAlbums.length > 0 && (
+              <span className="text-[11px] font-medium text-indigo-600">
+                ({selectedAlbums.length})
+              </span>
+            )}
+          </span>
+          {selectedAlbums.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setSelectedAlbums([])}
+              className="text-[11px] font-medium text-slate-500 hover:text-slate-800 cursor-pointer"
+            >
+              All
+            </button>
+          )}
+        </div>
+
+        {albumsWithCounts.length > 6 && (
+          <input
+            type="text"
+            value={albumFilterQuery}
+            onChange={(e) => setAlbumFilterQuery(e.target.value)}
+            placeholder="Filter albums..."
+            className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10"
+          />
+        )}
+
+        <div className="max-h-56 overflow-y-auto space-y-0.5 pr-1">
+          {visibleAlbums.length === 0 ? (
+            <p className="text-[11px] text-slate-400 py-1">No matching albums.</p>
+          ) : (
+            visibleAlbums.map((album) => {
+              const checked = selectedAlbums.includes(album.id);
+              return (
+                <label
+                  key={album.id}
+                  className={`flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs cursor-pointer transition ${
+                    checked
+                      ? 'bg-indigo-50 text-indigo-900 font-medium'
+                      : 'text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleAlbum(album.id)}
+                      className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer shrink-0"
+                    />
+                    <span className="truncate" title={album.title}>
+                      {album.title}
+                    </span>
+                  </span>
+                  <span className="text-[10px] text-slate-400 tabular-nums shrink-0">
+                    {album.photoCount}
+                  </span>
+                </label>
+              );
+            })
+          )}
+        </div>
+      </div>
+
+      {/* Date Taken Range */}
+      <div className="space-y-2 pt-3 border-t border-slate-100">
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+          <Calendar className="w-3.5 h-3.5 text-slate-400" />
+          Date Taken
+        </span>
+        <div className="space-y-2">
+          <div>
+            <label className="block text-[10px] uppercase tracking-wider text-slate-400 mb-1">
+              From
+            </label>
+            <input
+              type="date"
+              value={dateFrom}
+              onChange={(e) => setDateFrom(e.target.value)}
+              aria-label="Date taken from"
+              className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10"
+            />
+          </div>
+          <div>
+            <label className="block text-[10px] uppercase tracking-wider text-slate-400 mb-1">
+              To
+            </label>
+            <input
+              type="date"
+              value={dateTo}
+              onChange={(e) => setDateTo(e.target.value)}
+              aria-label="Date taken to"
+              className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10"
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Orientation */}
+      <div className="space-y-2 pt-3 border-t border-slate-100">
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+          <Maximize2 className="w-3.5 h-3.5 text-slate-400" />
+          Orientation
+        </span>
+        <div className="grid grid-cols-2 gap-1.5">
+          {ORIENTATIONS.map((ori) => {
+            const active = selectedOrientation === ori.id;
+            return (
+              <button
+                key={ori.id}
+                type="button"
+                onClick={() => setSelectedOrientation(ori.id)}
+                className={`text-xs font-medium py-1.5 px-2.5 rounded-lg border transition cursor-pointer ${
+                  active
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                {ori.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* License */}
+      <div className="space-y-2 pt-3 border-t border-slate-100">
+        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+          <ShieldCheck className="w-3.5 h-3.5 text-slate-400" />
+          License
+        </span>
+        <select
+          value={selectedLicense}
+          onChange={(e) => setSelectedLicense(e.target.value)}
+          aria-label="Filter by license"
+          className="w-full px-2.5 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10 cursor-pointer"
+        >
+          {LICENSES.map((lic) => (
+            <option key={lic.id} value={lic.id}>
+              {lic.label}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {/* Multi-Select Tags */}
+      <div className="space-y-2 pt-3 border-t border-slate-100">
+        <div className="flex items-center justify-between">
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+            <Tag className="w-3.5 h-3.5 text-slate-400" />
+            Tags
+            {selectedTags.length > 0 && (
+              <span className="text-[11px] font-medium text-indigo-600">
+                ({selectedTags.length})
+              </span>
+            )}
+          </span>
+          {selectedTags.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setSelectedTags([])}
+              className="text-[11px] font-medium text-rose-600 hover:text-rose-700 cursor-pointer"
+            >
+              Clear
+            </button>
+          )}
+        </div>
+
+        {allTags.length > 10 && (
+          <input
+            type="text"
+            value={tagFilterQuery}
+            onChange={(e) => setTagFilterQuery(e.target.value)}
+            placeholder="Filter tags..."
+            className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10"
+          />
+        )}
+
+        <div className="flex flex-wrap gap-1.5 max-h-56 overflow-y-auto pr-1">
+          {visibleTags.length === 0 ? (
+            <p className="text-[11px] text-slate-400 py-1">No matching tags.</p>
+          ) : (
+            visibleTags.map(({ tag }) => {
+              const active = selectedTags.includes(tag);
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  onClick={() => toggleTag(tag)}
+                  className={`text-[11px] font-medium px-2 py-1 rounded-full border transition cursor-pointer ${
+                    active
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                >
+                  #{tag}
+                </button>
+              );
+            })
+          )}
+        </div>
+      </div>
+    </div>
+  );
 
   return (
     <div className="min-h-screen bg-[#FAF9F7] text-slate-900 font-sans antialiased">
@@ -2281,217 +2607,193 @@ export default function App() {
         </div>
       </header>
 
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
-        {/* Search, Filter & Sort Toolbar */}
-        <section className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-4 sm:p-5 space-y-4">
-          {/* Row 1: Keyword Search, Album Dropdown, Sort Dropdown */}
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-center">
-            <div className="md:col-span-5 relative">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={`Search ${account.displayName}'s photos, albums, tags...`}
-                className="w-full pl-10 pr-9 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-xl text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10 focus:border-slate-400 transition"
-              />
-              {searchQuery && (
+      <main className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 py-5 sm:py-6">
+        <div className="flex flex-col lg:flex-row gap-6 items-start">
+          {/* Desktop Sticky Left Filter Rail */}
+          <aside className="hidden lg:block w-72 shrink-0 sticky top-20 max-h-[calc(100vh-6rem)] overflow-y-auto bg-white rounded-2xl border border-slate-200/80 shadow-sm p-4">
+            {filterRailContent}
+          </aside>
+
+          {/* Mobile Slide-Over Filter Drawer */}
+          {mobileFiltersOpen && (
+            <div
+              className="fixed inset-0 z-50 lg:hidden flex"
+              role="dialog"
+              aria-modal="true"
+              onClick={() => setMobileFiltersOpen(false)}
+            >
+              <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs" />
+              <div
+                className="relative w-80 max-w-[85vw] bg-white h-full shadow-2xl p-5 overflow-y-auto flex flex-col gap-4"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+                  <span className="text-sm font-semibold text-slate-900">Filter Photos</span>
+                  <button
+                    type="button"
+                    onClick={() => setMobileFiltersOpen(false)}
+                    className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="flex-1">{filterRailContent}</div>
                 <button
                   type="button"
-                  onClick={() => setSearchQuery('')}
-                  aria-label="Clear search"
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-400 hover:text-slate-700 cursor-pointer"
+                  onClick={() => setMobileFiltersOpen(false)}
+                  className="w-full py-2.5 rounded-xl bg-slate-900 text-white text-xs font-medium cursor-pointer"
+                >
+                  Show {filteredPhotos.length} {filteredPhotos.length === 1 ? 'photo' : 'photos'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Right Column: Slim Top Bar + Results + Gallery Grid */}
+          <div className="flex-1 min-w-0 w-full space-y-5">
+            {/* Compact Search & Sort Bar */}
+            <section className="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-3 sm:p-3.5 flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-center">
+              <button
+                type="button"
+                onClick={() => setMobileFiltersOpen(true)}
+                className="lg:hidden inline-flex items-center justify-center gap-2 px-3.5 py-2.5 text-xs font-medium bg-slate-50 border border-slate-200 rounded-xl text-slate-800 hover:bg-slate-100 cursor-pointer shrink-0"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                Filters
+                {activeFilterCount > 0 && (
+                  <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-slate-900 text-white text-[10px]">
+                    {activeFilterCount}
+                  </span>
+                )}
+              </button>
+
+              <div className="flex-1 relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder={`Search ${account.displayName}'s photos, albums, tags...`}
+                  className="w-full pl-10 pr-9 py-2 text-sm bg-slate-50 border border-slate-200 rounded-xl text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10 focus:border-slate-400 transition"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Clear search"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-md text-slate-400 hover:text-slate-700 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="relative sm:w-48 shrink-0">
+                <ArrowUpDown className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <select
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value)}
+                  aria-label="Sort photos"
+                  className="w-full pl-9 pr-7 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-800 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10 appearance-none cursor-pointer"
+                >
+                  {SORT_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </section>
+
+            {/* Active Album Info Banner / Selected Albums Pills */}
+            {activeAlbumObjs.length === 1 && (
+              <section className="bg-indigo-50/70 border border-indigo-200/80 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <FolderOpen className="w-4 h-4 text-indigo-600" />
+                    <h2 className="text-base font-semibold text-slate-900">
+                      {activeAlbumObjs[0].title}
+                    </h2>
+                    <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-white text-indigo-700 border border-indigo-200">
+                      {activeAlbumObjs[0].photoCount} {activeAlbumObjs[0].photoCount === 1 ? 'photo' : 'photos'}
+                    </span>
+                    <span className="text-xs text-slate-500">{activeAlbumObjs[0].dateSpan}</span>
+                  </div>
+                  {activeAlbumObjs[0].description && (
+                    <p className="text-sm text-slate-600 leading-relaxed max-w-3xl">
+                      {activeAlbumObjs[0].description}
+                    </p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedAlbums([])}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-full bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-50 transition cursor-pointer shrink-0 self-start sm:self-center"
                 >
                   <X className="w-3.5 h-3.5" />
+                  Show all albums
+                </button>
+              </section>
+            )}
+
+            {activeAlbumObjs.length > 1 && (
+              <section className="bg-indigo-50/70 border border-indigo-200/80 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-900 mr-1">
+                    <FolderOpen className="w-3.5 h-3.5 text-indigo-600" />
+                    {activeAlbumObjs.length} albums selected:
+                  </span>
+                  {activeAlbumObjs.map((alb) => (
+                    <button
+                      key={alb.id}
+                      type="button"
+                      onClick={() => toggleAlbum(alb.id)}
+                      className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-full bg-white border border-indigo-200 text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                    >
+                      {alb.title}
+                      <X className="w-3 h-3" />
+                    </button>
+                  ))}
+                  {pageInfo.hasMorePerAlbum && (
+                    <span className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full">
+                      Showing first 500 per album
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedAlbums([])}
+                  className="text-xs font-medium text-indigo-700 hover:text-indigo-900 cursor-pointer"
+                >
+                  Clear albums
+                </button>
+              </section>
+            )}
+
+            {/* Result Count & Reset Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3 px-1">
+              <div className="flex items-center gap-2 text-sm text-slate-600">
+                <span className="font-semibold text-slate-900 tabular-nums">
+                  {filteredPhotos.length}
+                </span>
+                <span>
+                  {filteredPhotos.length === 1 ? 'photo' : 'photos'} in{' '}
+                  <strong className="font-medium text-slate-800">{account.displayName}</strong>’s account
+                  {hasActiveFilters ? ' matching filters' : ''}
+                </span>
+              </div>
+
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={resetAllFilters}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-white border border-slate-200 px-3 py-1.5 rounded-full hover:bg-slate-50 transition cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Reset all filters &amp; sort
                 </button>
               )}
             </div>
-
-            <div className="md:col-span-4 relative">
-              <FolderOpen className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <select
-                value={selectedAlbum}
-                onChange={(e) => setSelectedAlbum(e.target.value)}
-                aria-label="Filter by album"
-                className="w-full pl-10 pr-8 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-xl text-slate-800 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10 focus:border-slate-400 transition appearance-none cursor-pointer"
-              >
-                <option value="all">All Albums ({photos.length})</option>
-                {albumsWithCounts.map((album) => (
-                  <option key={album.id} value={album.id}>
-                    {album.title} ({album.photoCount})
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="md:col-span-3 relative">
-              <ArrowUpDown className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <select
-                value={sortBy}
-                onChange={(e) => setSortBy(e.target.value)}
-                aria-label="Sort photos"
-                className="w-full pl-10 pr-8 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-xl text-slate-800 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10 focus:border-slate-400 transition appearance-none cursor-pointer"
-              >
-                {SORT_OPTIONS.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          </div>
-
-          {/* Row 2: Date Range, License, Orientation */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-center pt-1">
-            <div className="lg:col-span-5 flex items-center gap-2">
-              <div className="relative flex-1">
-                <Calendar className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="date"
-                  value={dateFrom}
-                  onChange={(e) => setDateFrom(e.target.value)}
-                  aria-label="Date taken from"
-                  className="w-full pl-8 pr-2.5 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10"
-                />
-              </div>
-              <span className="text-xs text-slate-400">to</span>
-              <div className="relative flex-1">
-                <Calendar className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="date"
-                  value={dateTo}
-                  onChange={(e) => setDateTo(e.target.value)}
-                  aria-label="Date taken to"
-                  className="w-full pl-8 pr-2.5 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10"
-                />
-              </div>
-            </div>
-
-            <div className="lg:col-span-3 relative">
-              <ShieldCheck className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <select
-                value={selectedLicense}
-                onChange={(e) => setSelectedLicense(e.target.value)}
-                aria-label="Filter by license"
-                className="w-full pl-9 pr-7 py-2 text-xs bg-slate-50 border border-slate-200 rounded-xl text-slate-800 focus:bg-white focus:outline-none focus:ring-2 focus:ring-slate-900/10 appearance-none cursor-pointer"
-              >
-                {LICENSES.map((lic) => (
-                  <option key={lic.id} value={lic.id}>
-                    {lic.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="lg:col-span-4 flex items-center gap-1 p-1 bg-slate-100 rounded-xl overflow-x-auto">
-              {ORIENTATIONS.map((ori) => {
-                const active = selectedOrientation === ori.id;
-                return (
-                  <button
-                    key={ori.id}
-                    type="button"
-                    onClick={() => setSelectedOrientation(ori.id)}
-                    className={`flex-1 whitespace-nowrap text-xs font-medium py-1.5 px-2.5 rounded-lg transition cursor-pointer ${
-                      active
-                        ? 'bg-white text-slate-900 shadow-sm'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {ori.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Row 3: Dynamic Multi-Select Tag Filter Chips */}
-          <div className="flex flex-wrap items-center gap-1.5 pt-2.5 border-t border-slate-100">
-            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 mr-1">
-              <Tag className="w-3.5 h-3.5" />
-              Tags:
-            </span>
-            {allTags.map(({ tag }) => {
-              const active = selectedTags.includes(tag);
-              return (
-                <button
-                  key={tag}
-                  type="button"
-                  onClick={() => toggleTag(tag)}
-                  className={`text-xs font-medium px-2.5 py-1 rounded-full border transition cursor-pointer ${
-                    active
-                      ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
-                      : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100 hover:text-slate-900'
-                  }`}
-                >
-                  #{tag}
-                </button>
-              );
-            })}
-            {selectedTags.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setSelectedTags([])}
-                className="text-xs font-medium text-rose-600 hover:text-rose-700 px-2 py-1 rounded-full hover:bg-rose-50 transition cursor-pointer ml-auto"
-              >
-                Clear tags ({selectedTags.length})
-              </button>
-            )}
-          </div>
-        </section>
-
-        {/* Active Album Info Banner */}
-        {activeAlbumObj && (
-          <section className="bg-indigo-50/70 border border-indigo-200/80 rounded-2xl p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="space-y-1">
-              <div className="flex flex-wrap items-center gap-2">
-                <FolderOpen className="w-4 h-4 text-indigo-600" />
-                <h2 className="text-base font-semibold text-slate-900">
-                  {activeAlbumObj.title}
-                </h2>
-                <span className="text-xs font-medium px-2.5 py-0.5 rounded-full bg-white text-indigo-700 border border-indigo-200">
-                  {activeAlbumObj.photoCount} {activeAlbumObj.photoCount === 1 ? 'photo' : 'photos'}
-                </span>
-                <span className="text-xs text-slate-500">{activeAlbumObj.dateSpan}</span>
-              </div>
-              <p className="text-sm text-slate-600 leading-relaxed max-w-3xl">
-                {activeAlbumObj.description}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setSelectedAlbum('all')}
-              className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-full bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-50 transition cursor-pointer shrink-0 self-start sm:self-center"
-            >
-              <X className="w-3.5 h-3.5" />
-              Show all albums
-            </button>
-          </section>
-        )}
-
-        {/* Result Count & Reset Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-1">
-          <div className="flex items-center gap-2 text-sm text-slate-600">
-            <span className="font-semibold text-slate-900 tabular-nums">
-              {filteredPhotos.length}
-            </span>
-            <span>
-              {filteredPhotos.length === 1 ? 'photo' : 'photos'} in{' '}
-              <strong className="font-medium text-slate-800">{account.displayName}</strong>’s account
-              {hasActiveFilters ? ' matching filters' : ''}
-            </span>
-          </div>
-
-          {hasActiveFilters && (
-            <button
-              type="button"
-              onClick={resetAllFilters}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-white border border-slate-200 px-3 py-1.5 rounded-full hover:bg-slate-50 transition cursor-pointer"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              Reset all filters &amp; sort
-            </button>
-          )}
-        </div>
 
         {/* Live Proxy Error Banner */}
         {fetchError && (
@@ -2687,6 +2989,8 @@ export default function App() {
             )}
           </div>
         )}
+          </div>
+        </div>
       </main>
 
       {/* Subtle Toast Notification */}
