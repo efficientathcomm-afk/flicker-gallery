@@ -372,13 +372,13 @@ function getApiBase(photosEndpoint = '/api/photos') {
   }
 }
 
-async function downloadPhotoByTitle(photo, onStatus, proxyEndpoint = '') {
+async function downloadPhotoByTitle(photo, onStatus, proxyEndpoint = '', options = {}) {
   const filename = sanitizeFilename(photo.title, photo.id);
   const targetUrl = photo.originalUrl || photo.imageUrl;
 
   // Open Save As picker immediately on Chrome/Edge (must run inside the click gesture)
   let fileHandle = null;
-  if (typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function') {
+  if (!options.skipSavePicker && typeof window !== 'undefined' && typeof window.showSaveFilePicker === 'function') {
     try {
       fileHandle = await window.showSaveFilePicker({
         suggestedName: filename,
@@ -505,8 +505,9 @@ function readFiltersFromURL() {
         : [];
     const dateFrom = params.get('from') || '';
     const dateTo = params.get('to') || '';
+    const untagged = params.get('untagged') === '1';
     const sort = params.get('sort') || 'newest';
-    return { q, tags, license, orientation, albums, dateFrom, dateTo, sort };
+    return { q, tags, license, orientation, albums, dateFrom, dateTo, untagged, sort };
   } catch {
     return {
       q: '',
@@ -516,6 +517,7 @@ function readFiltersFromURL() {
       albums: [],
       dateFrom: '',
       dateTo: '',
+      untagged: false,
       sort: 'newest'
     };
   }
@@ -1773,8 +1775,13 @@ export default function App() {
   const [selectedOrientation, setSelectedOrientation] = useState(initialFilters.orientation);
   const [selectedAlbums, setSelectedAlbums] = useState(initialFilters.albums);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [untaggedOnly, setUntaggedOnly] = useState(initialFilters.untagged);
   const [albumFilterQuery, setAlbumFilterQuery] = useState('');
   const [tagFilterQuery, setTagFilterQuery] = useState('');
+  const [selectedPhotoIds, setSelectedPhotoIds] = useState([]);
+  const [lastSelectedPhotoId, setLastSelectedPhotoId] = useState(null);
+  const [batchTagInput, setBatchTagInput] = useState('');
+  const [batchWorking, setBatchWorking] = useState(false);
   const [dateFrom, setDateFrom] = useState(initialFilters.dateFrom);
   const [dateTo, setDateTo] = useState(initialFilters.dateTo);
   const [sortBy, setSortBy] = useState(initialFilters.sort);
@@ -1880,6 +1887,7 @@ export default function App() {
       if (selectedOrientation !== 'all') params.set('orientation', selectedOrientation);
       if (dateFrom) params.set('from', dateFrom);
       if (dateTo) params.set('to', dateTo);
+      if (untaggedOnly) params.set('untagged', '1');
       if (sortBy !== 'newest') params.set('sort', sortBy);
 
       const qs = params.toString();
@@ -1888,7 +1896,7 @@ export default function App() {
     } catch {
       // Ignore in restricted history contexts
     }
-  }, [searchQuery, selectedAlbums, selectedTags, selectedLicense, selectedOrientation, dateFrom, dateTo, sortBy]);
+  }, [searchQuery, selectedAlbums, selectedTags, selectedLicense, selectedOrientation, dateFrom, dateTo, untaggedOnly, sortBy]);
 
   // Live API: fetch albums once when Live mode is enabled
   useEffect(() => {
@@ -2121,6 +2129,7 @@ export default function App() {
       if (selectedOrientation !== 'all' && photo.orientation !== selectedOrientation) return false;
       if (dateFrom && photo.dateTaken < dateFrom) return false;
       if (dateTo && photo.dateTaken > dateTo) return false;
+      if (untaggedOnly && photo.tags.length > 0) return false;
       if (selectedTags.length > 0) {
         const photoTagSet = new Set(photo.tags.map((t) => t.toLowerCase()));
         if (!selectedTags.every((t) => photoTagSet.has(t.toLowerCase()))) return false;
@@ -2158,7 +2167,7 @@ export default function App() {
           return b.dateTaken.localeCompare(a.dateTaken);
       }
     });
-  }, [photos, searchQuery, selectedAlbums, selectedTags, selectedLicense, selectedOrientation, dateFrom, dateTo, sortBy, albumMap]);
+  }, [photos, searchQuery, selectedAlbums, selectedTags, selectedLicense, selectedOrientation, dateFrom, dateTo, untaggedOnly, sortBy, albumMap]);
 
   // Tag Management handlers (syncs to Flickr via /api/tags in Live mode)
   const syncTagsToFlickr = useCallback(async (photoId, nextTags, prevTags, successMessage) => {
@@ -2255,6 +2264,125 @@ export default function App() {
     );
   }, []);
 
+  const untaggedCount = useMemo(
+    () => photos.filter((p) => p.tags.length === 0).length,
+    [photos]
+  );
+
+  const datePresets = useMemo(() => {
+    const fmt = (d) => d.toISOString().slice(0, 10);
+    const now = new Date();
+    const last7 = new Date(now);
+    last7.setDate(now.getDate() - 7);
+    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    const seasonYear = now.getMonth() >= 7 ? now.getFullYear() : now.getFullYear() - 1;
+    const seasonStart = new Date(seasonYear, 7, 1); // Aug 1 academic athletics year start
+    return [
+      { id: '7d', label: 'Last 7 Days', from: fmt(last7), to: fmt(now) },
+      { id: 'month', label: 'This Month', from: fmt(monthStart), to: fmt(now) },
+      { id: 'season', label: 'This Season', from: fmt(seasonStart), to: fmt(now) },
+    ];
+  }, []);
+
+  const applyDatePreset = useCallback((preset) => {
+    if (dateFrom === preset.from && dateTo === preset.to) {
+      setDateFrom('');
+      setDateTo('');
+    } else {
+      setDateFrom(preset.from);
+      setDateTo(preset.to);
+    }
+  }, [dateFrom, dateTo]);
+
+  const togglePhotoSelect = useCallback((photoId, shiftKey = false) => {
+    if (shiftKey && lastSelectedPhotoId) {
+      const idxA = filteredPhotos.findIndex((p) => p.id === lastSelectedPhotoId);
+      const idxB = filteredPhotos.findIndex((p) => p.id === photoId);
+      if (idxA !== -1 && idxB !== -1) {
+        const [start, end] = idxA < idxB ? [idxA, idxB] : [idxB, idxA];
+        const rangeIds = filteredPhotos.slice(start, end + 1).map((p) => p.id);
+        setSelectedPhotoIds((prev) => Array.from(new Set([...prev, ...rangeIds])));
+        setLastSelectedPhotoId(photoId);
+        return;
+      }
+    }
+    setSelectedPhotoIds((prev) =>
+      prev.includes(photoId) ? prev.filter((id) => id !== photoId) : [...prev, photoId]
+    );
+    setLastSelectedPhotoId(photoId);
+  }, [filteredPhotos, lastSelectedPhotoId]);
+
+  const handleBatchApplyTag = useCallback(async (rawTag) => {
+    const tag = cleanCanonicalTag(rawTag);
+    if (!tag || selectedPhotoIds.length === 0 || batchWorking) return;
+
+    const targetIds = [...selectedPhotoIds];
+    setBatchWorking(true);
+    let updated = 0;
+    let failed = 0;
+
+    for (const id of targetIds) {
+      const target = photos.find((p) => p.id === id);
+      if (!target) continue;
+      if (target.tags.some((t) => t.toLowerCase() === tag.toLowerCase())) continue;
+
+      const prevTags = target.tags;
+      const nextTags = [...prevTags, tag];
+      setPhotos((prev) => prev.map((p) => (p.id === id ? { ...p, tags: nextTags } : p)));
+
+      if (dataMode === 'live' && proxyUrl) {
+        try {
+          const base = getApiBase(proxyUrl);
+          const res = await fetch(`${base}/api/tags`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ photoId: id, tags: nextTags }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || data.stat !== 'ok') throw new Error(data.error || 'Failed');
+          updated += 1;
+        } catch {
+          failed += 1;
+          setPhotos((prev) => prev.map((p) => (p.id === id ? { ...p, tags: prevTags } : p)));
+        }
+      } else {
+        updated += 1;
+      }
+    }
+
+    setBatchTagInput('');
+    setBatchWorking(false);
+    if (failed > 0) {
+      showToast(`Tagged ${updated} photo${updated === 1 ? '' : 's'} with "${tag}" (${failed} failed)`);
+    } else if (updated === 0) {
+      showToast(`All selected photos already have "${tag}"`);
+    } else {
+      showToast(
+        `Applied "${tag}" to ${updated} photo${updated === 1 ? '' : 's'}${dataMode === 'live' ? ' (saved to Flickr)' : ''}`
+      );
+    }
+  }, [selectedPhotoIds, batchWorking, photos, dataMode, proxyUrl, showToast]);
+
+  const handleBatchDownload = useCallback(async () => {
+    if (selectedPhotoIds.length === 0 || batchWorking) return;
+    setBatchWorking(true);
+    let okCount = 0;
+    for (const id of selectedPhotoIds) {
+      const target = photos.find((p) => p.id === id);
+      if (!target) continue;
+      const result = await downloadPhotoByTitle(
+        target,
+        (status) => setDownloadStatuses((prev) => ({ ...prev, [id]: status })),
+        dataMode === 'live' ? proxyUrl : '',
+        { skipSavePicker: true }
+      );
+      if (result?.ok) okCount += 1;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    setBatchWorking(false);
+    showToast(`Queued ${okCount} of ${selectedPhotoIds.length} photo download${selectedPhotoIds.length === 1 ? '' : 's'}`);
+  }, [selectedPhotoIds, batchWorking, photos, dataMode, proxyUrl, showToast]);
+
   const resetAllFilters = useCallback(() => {
     setSearchQuery('');
     setSelectedAlbums([]);
@@ -2263,6 +2391,7 @@ export default function App() {
     setSelectedOrientation('all');
     setDateFrom('');
     setDateTo('');
+    setUntaggedOnly(false);
     setSortBy('newest');
     setAlbumFilterQuery('');
     setTagFilterQuery('');
@@ -2271,6 +2400,7 @@ export default function App() {
   const activeFilterCount =
     selectedAlbums.length +
     selectedTags.length +
+    (untaggedOnly ? 1 : 0) +
     (selectedLicense !== 'all' ? 1 : 0) +
     (selectedOrientation !== 'all' ? 1 : 0) +
     (dateFrom ? 1 : 0) +
@@ -2327,6 +2457,31 @@ export default function App() {
           </button>
         )}
       </div>
+
+      {/* Show Untagged Only Toggle */}
+      <button
+        type="button"
+        onClick={() => setUntaggedOnly((prev) => !prev)}
+        className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-xs font-medium transition cursor-pointer ${
+          untaggedOnly
+            ? 'bg-amber-50 border-amber-300 text-amber-900'
+            : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+        }`}
+      >
+        <span className="inline-flex items-center gap-2">
+          <span
+            className={`w-2 h-2 rounded-full ${untaggedOnly ? 'bg-amber-500' : 'bg-slate-300'}`}
+          />
+          Show untagged only
+        </span>
+        <span
+          className={`text-[10px] font-semibold px-1.5 py-0.5 rounded-full tabular-nums ${
+            untaggedOnly ? 'bg-amber-200/70 text-amber-900' : 'bg-white text-slate-500 border border-slate-200'
+          }`}
+        >
+          {untaggedCount}
+        </span>
+      </button>
 
       {/* Multi-Select Albums */}
       <div className="space-y-2 pt-3 border-t border-slate-100">
@@ -2403,6 +2558,25 @@ export default function App() {
           <Calendar className="w-3.5 h-3.5 text-slate-400" />
           Date Taken
         </span>
+        <div className="flex flex-wrap gap-1.5">
+          {datePresets.map((preset) => {
+            const active = dateFrom === preset.from && dateTo === preset.to;
+            return (
+              <button
+                key={preset.id}
+                type="button"
+                onClick={() => applyDatePreset(preset)}
+                className={`text-[11px] font-medium px-2 py-1 rounded-lg border transition cursor-pointer ${
+                  active
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100 hover:text-slate-900'
+                }`}
+              >
+                {preset.label}
+              </button>
+            );
+          })}
+        </div>
         <div className="space-y-2">
           <div>
             <label className="block text-[10px] uppercase tracking-wider text-slate-400 mb-1">
@@ -2795,6 +2969,80 @@ export default function App() {
               )}
             </div>
 
+            {/* Bulk Action Bar (appears when 1+ photos are selected) */}
+            {selectedPhotoIds.length > 0 && (
+              <section className="sticky top-[4.5rem] z-20 bg-slate-900 text-white rounded-2xl shadow-lg p-3 sm:p-3.5 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2 text-xs font-medium">
+                  <span className="bg-indigo-500 text-white px-2 py-0.5 rounded-full tabular-nums">
+                    {selectedPhotoIds.length} selected
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedPhotoIds(filteredPhotos.map((p) => p.id))}
+                    className="text-slate-300 hover:text-white underline cursor-pointer"
+                  >
+                    Select all ({filteredPhotos.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedPhotoIds([]);
+                      setLastSelectedPhotoId(null);
+                    }}
+                    className="text-slate-300 hover:text-white cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 flex-1 justify-end min-w-[240px]">
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      handleBatchApplyTag(batchTagInput);
+                    }}
+                    className="flex items-center gap-1.5"
+                  >
+                    <input
+                      type="text"
+                      list="batch-roster-tags"
+                      value={batchTagInput}
+                      onChange={(e) => setBatchTagInput(e.target.value)}
+                      placeholder="Tag selected photos..."
+                      disabled={batchWorking}
+                      className="text-xs px-2.5 py-1.5 rounded-lg bg-slate-800 border border-slate-700 text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-400 w-44"
+                    />
+                    <datalist id="batch-roster-tags">
+                      {(rosters.find((r) => r.id === activeRosterId)?.entries || []).map((e) => (
+                        <option key={e.name} value={e.name} />
+                      ))}
+                      {allTags.slice(0, 30).map((t) => (
+                        <option key={t.tag} value={t.tag} />
+                      ))}
+                    </datalist>
+                    <button
+                      type="submit"
+                      disabled={batchWorking || !batchTagInput.trim()}
+                      className="inline-flex items-center gap-1 text-xs font-medium px-3 py-1.5 rounded-lg bg-indigo-500 hover:bg-indigo-400 disabled:opacity-50 text-white cursor-pointer"
+                    >
+                      <Tag className="w-3 h-3" />
+                      {batchWorking ? 'Working…' : 'Apply Tag'}
+                    </button>
+                  </form>
+
+                  <button
+                    type="button"
+                    onClick={handleBatchDownload}
+                    disabled={batchWorking}
+                    className="inline-flex items-center gap-1 text-xs font-medium px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-50 text-white cursor-pointer"
+                  >
+                    <Download className="w-3 h-3" />
+                    Download ({selectedPhotoIds.length})
+                  </button>
+                </div>
+              </section>
+            )}
+
         {/* Live Proxy Error Banner */}
         {fetchError && (
           <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded-2xl p-4 text-sm flex items-center justify-between gap-4">
@@ -2852,11 +3100,23 @@ export default function App() {
               const licenseMeta = getLicenseMeta(photo.licenseId);
               const album = albumMap.get(photo.albumId);
               const dlStatus = downloadStatuses[photo.id];
+              const isSelected = selectedPhotoIds.includes(photo.id);
+              const isUntagged = photo.tags.length === 0;
               return (
                 <article
                   key={photo.id}
-                  onClick={() => setActivePhotoId(photo.id)}
-                  className="group relative break-inside-avoid rounded-2xl overflow-hidden bg-white border border-slate-200/80 shadow-xs hover:shadow-xl transition-all duration-300 cursor-pointer"
+                  onClick={(e) => {
+                    if (e.shiftKey || selectedPhotoIds.length > 0) {
+                      togglePhotoSelect(photo.id, e.shiftKey);
+                    } else {
+                      setActivePhotoId(photo.id);
+                    }
+                  }}
+                  className={`group relative break-inside-avoid rounded-2xl overflow-hidden bg-white border shadow-xs hover:shadow-xl transition-all duration-300 cursor-pointer ${
+                    isSelected
+                      ? 'ring-2 ring-indigo-500 border-indigo-500'
+                      : 'border-slate-200/80'
+                  }`}
                 >
                   <div className="relative overflow-hidden bg-slate-100">
                     <img
@@ -2866,13 +3126,41 @@ export default function App() {
                       className="w-full h-auto block object-cover transition-transform duration-500 ease-out group-hover:scale-[1.03]"
                     />
 
+                    {/* Always-visible Bulk Select Checkbox + Tag-Status Badge */}
+                    <div className="absolute top-2.5 left-2.5 z-10 flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          togglePhotoSelect(photo.id, e.shiftKey);
+                        }}
+                        title="Select photo (Shift-click for range)"
+                        aria-label={isSelected ? 'Deselect photo' : 'Select photo'}
+                        className={`w-6 h-6 rounded-lg border flex items-center justify-center shadow-sm transition cursor-pointer ${
+                          isSelected
+                            ? 'bg-indigo-600 border-indigo-600 text-white'
+                            : 'bg-white/90 border-slate-300 text-transparent hover:border-indigo-400'
+                        }`}
+                      >
+                        <Check className="w-3.5 h-3.5" />
+                      </button>
+
+                      {isUntagged ? (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-100/95 text-amber-900 border border-amber-300 shadow-xs">
+                          Untagged
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full bg-slate-900/70 text-white backdrop-blur-xs shadow-xs">
+                          <Tag className="w-2.5 h-2.5" />
+                          {photo.tags.length}
+                        </span>
+                      )}
+                    </div>
+
                     {/* Hover Overlay with Download by Title & Share */}
                     <div className="absolute inset-0 bg-gradient-to-t from-slate-950/80 via-slate-950/20 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300 flex flex-col justify-between p-3.5">
-                      <div className="flex items-start justify-between gap-2">
-                        <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2.5 py-1 rounded-full bg-white/95 backdrop-blur-sm text-slate-800 shadow-sm">
-                          <ShieldCheck className="w-3 h-3 text-emerald-600" />
-                          {licenseMeta.short}
-                        </span>
+                      <div className="flex items-start justify-end gap-2">
+                        <span className="sr-only">{licenseMeta.short}</span>
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
